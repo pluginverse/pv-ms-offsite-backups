@@ -2,7 +2,7 @@
 
 Network-wide offsite media backup queue, zero-dependency S3 sender, and native WordPress media module for WordPress Multisite.
 
-Designed to be network-activated and configured entirely in code through WordPress hooks and filters—no settings pages, no credentials stored in the database, and no runtime Composer dependencies.
+Designed to be network-activated on Multisite (and equally compatible with single-site WordPress, where `blog_id` stays `1`) and configured entirely in code through WordPress hooks and filters—no settings pages, no credentials stored in the database, and no runtime Composer dependencies.
 
 ## Features
 
@@ -31,7 +31,7 @@ Install a tagged release or the built branch with Composer (runtime files only, 
 
 Or track `"dev-main-built"` / `"dev-release-built"` for branch-based Composer installs, or install the WordPress.org package / GitHub Release `.zip`.
 
-Network-activate the plugin (or load it from `client-mu-plugins/` and run `wp pv-ms-offsite-backups create-table` on deploy).
+Network-activate the plugin on Multisite, activate it normally on single-site WordPress, or load it from `client-mu-plugins/` and run `wp pv-ms-offsite-backups create-table` on deploy.
 
 Uninstalling the plugin drops the network queue table, deletes the schema version site option, and clears the main-site cron event. Per-attachment `backup_sent_at` post meta is left in place on sites so backup history is not destroyed on accidental uninstall.
 

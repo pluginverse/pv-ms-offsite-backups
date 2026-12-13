@@ -98,7 +98,9 @@ jobs:
           coverage: none
 
       - name: Stage WordPress.org distribution directory
-        run: php bin/build-dist.php --no-zip
+        run: |
+          php bin/build-dist.php --no-zip
+          printf '{ "phpVersion": "8.4", "plugins": [] }\n' > .wp-env.json
 
       - name: Run WordPress Plugin Check
         uses: WordPress/plugin-check-action@v1

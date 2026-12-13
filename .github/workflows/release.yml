@@ -118,8 +118,33 @@ jobs:
       - name: PHPUnit (Multisite)
         run: npx --yes @wordpress/env@12 run --config=.wp-env.test.json --env-cwd=wp-content/plugins/pv-ms-offsite-backups cli vendor/bin/phpunit
 
+  plugin-check:
+    name: WordPress.org Plugin Check
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: zip
+          coverage: none
+
+      - name: Stage WordPress.org distribution directory
+        run: |
+          php bin/build-dist.php --no-zip
+          printf '{ "phpVersion": "8.4", "plugins": [] }\n' > .wp-env.json
+
+      - name: Run WordPress Plugin Check on release build
+        uses: WordPress/plugin-check-action@v1
+        with:
+          build-dir: './dist/pv-ms-offsite-backups'
+
   build-and-release:
-    needs: [validate, php74-entry-lint, test]
+    needs: [validate, php74-entry-lint, test, plugin-check]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -136,11 +161,6 @@ jobs:
 
       - name: Build clean WordPress.org distribution directory and ZIP
         run: php bin/build-dist.php
-
-      - name: Run WordPress Plugin Check on release build
-        uses: WordPress/plugin-check-action@v1
-        with:
-          build-dir: './dist/pv-ms-offsite-backups'
 
       - name: Upload release ZIP artifact
         uses: actions/upload-artifact@v4
