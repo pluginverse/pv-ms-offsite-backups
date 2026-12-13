@@ -1,0 +1,41 @@
+name: WordPress.org Assets Update
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - '.wordpress-org/**'
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  update-assets:
+    name: Sync .wordpress-org/ assets to WordPress.org SVN
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Check whether WordPress.org SVN secrets are configured
+        id: check-svn
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+        run: |
+          if [ -n "${SVN_USERNAME}" ] && [ -n "${SVN_PASSWORD}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SVN_USERNAME / SVN_PASSWORD secrets are not set; skipping WordPress.org asset sync."
+          fi
+
+      - name: Update WordPress.org plugin assets
+        if: steps.check-svn.outputs.configured == 'true'
+        uses: 10up/action-wordpress-plugin-asset-update@stable
+        env:
+          SLUG: pv-ms-offsite-backups
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}

@@ -1,0 +1,68 @@
+{
+    "name": "pluginverse/pv-ms-offsite-backups",
+    "description": "Network-wide offsite media backup queue and S3 sender for WordPress Multisite.",
+    "type": "wordpress-plugin",
+    "license": "GPL-3.0-or-later",
+    "authors": [
+        {
+            "name": "Plugin Verse"
+        }
+    ],
+    "require": {
+        "php": ">=8.4",
+        "composer/installers": "^2.3"
+    },
+    "require-dev": {
+        "php-stubs/wordpress-tests-stubs": "^7.0",
+        "php-stubs/wp-cli-stubs": "^2.11",
+        "phpstan/extension-installer": "^1.4",
+        "phpstan/phpstan": "^2.1",
+        "phpstan/phpstan-phpunit": "^2.0",
+        "phpunit/phpunit": "^9.6",
+        "rector/rector": "^2.0",
+        "szepeviktor/phpstan-wordpress": "^2.0",
+        "wp-phpunit/wp-phpunit": "^7.0",
+        "yoast/phpunit-polyfills": "^4.0"
+    },
+    "autoload-dev": {
+        "psr-4": {
+            "PV\\MsOffsiteBackups\\": "src/",
+            "PV\\MsOffsiteBackups\\Tests\\": "tests/"
+        }
+    },
+    "config": {
+        "platform": {
+            "php": "8.4"
+        },
+        "process-timeout": 900,
+        "sort-packages": true,
+        "allow-plugins": {
+            "composer/installers": true,
+            "phpstan/extension-installer": true
+        }
+    },
+    "scripts": {
+        "env:start": "npx --yes @wordpress/env@12 start",
+        "env:debug": "npx --yes @wordpress/env@12 start --xdebug=debug,profile,trace",
+        "env:stop": "npx --yes @wordpress/env@12 stop",
+        "test:start": "npx --yes @wordpress/env@12 start --config=.wp-env.test.json",
+        "test:stop": "npx --yes @wordpress/env@12 stop --config=.wp-env.test.json",
+        "test": "npx --yes @wordpress/env@12 run --config=.wp-env.test.json --env-cwd=wp-content/plugins/pv-ms-offsite-backups cli vendor/bin/phpunit",
+        "analyse": "phpstan analyse --memory-limit=1G",
+        "rector": "rector process --dry-run",
+        "rector:fix": "rector process",
+        "classmap": "@php bin/classmap.php",
+        "classmap:check": "@php bin/classmap.php --check",
+        "dist": "@php bin/build-dist.php",
+        "check": [
+            "@classmap:check",
+            "@analyse",
+            "@rector"
+        ]
+    },
+    "scripts-descriptions": {
+        "test": "Run PHPUnit inside the wp-env test environment (start it first with composer test:start)",
+        "dist": "Build clean WordPress.org staging directory and ZIP archive in dist/",
+        "check": "Fast local gate: classmap freshness, PHPStan, Rector dry run"
+    }
+}

@@ -1,0 +1,17 @@
+/vendor/
+/node_modules/
+/build/
+/dist/
+.wp-env.override.json
+.wp-env.test.override.json
+.phpunit.result.cache
+.phpunit.cache/
+/coverage/
+.DS_Store
+.idea/workspace.xml
+.idea/sonarlint/
+*.log
+
+# Local-only prior-art references and notes; never committed.
+/refs/
+/docs/local/

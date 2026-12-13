@@ -1,0 +1,216 @@
+name: Release (Composer + GitHub + WordPress.org)
+
+on:
+  push:
+    tags:
+      - 'v*.*.*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Existing version tag to release (e.g. v0.1.0)'
+        required: true
+        type: string
+      dry_run:
+        description: 'Dry-run WordPress.org SVN deploy (build zip & validate only)'
+        required: false
+        default: false
+        type: boolean
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+      dry_run: ${{ steps.meta.outputs.dry_run }}
+    steps:
+      - name: Resolve release metadata
+        id: meta
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ inputs.tag }}"
+            DRY_RUN="${{ inputs.dry_run }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+            DRY_RUN="false"
+          fi
+
+          VERSION="${TAG#v}"
+          PRERELEASE="false"
+          if echo "${VERSION}" | grep -q '-'; then
+            PRERELEASE="true"
+            DRY_RUN="true"
+          fi
+
+          echo "tag=${TAG}" >> "$GITHUB_OUTPUT"
+          echo "version=${VERSION}" >> "$GITHUB_OUTPUT"
+          echo "prerelease=${PRERELEASE}" >> "$GITHUB_OUTPUT"
+          echo "dry_run=${DRY_RUN}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ steps.meta.outputs.tag }}
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - uses: ramsey/composer-install@v4
+
+      - name: Verify tag matches plugin Version and readme.txt Stable tag
+        run: |
+          VERSION="${{ steps.meta.outputs.version }}"
+          PLUGIN_VERSION=$(grep -m1 '^ \* Version:' pv-ms-offsite-backups.php | awk '{print $3}')
+          README_VERSION=$(grep -m1 '^Stable tag:' readme.txt | awk '{print $3}')
+          echo "Tag: ${VERSION}, Plugin: ${PLUGIN_VERSION}, readme.txt: ${README_VERSION}"
+          test "${PLUGIN_VERSION}" = "${VERSION}"
+          test "${README_VERSION}" = "${VERSION}"
+
+      - name: Classmap, PHPStan, Rector
+        run: composer check
+
+  php74-entry-lint:
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '7.4'
+          coverage: none
+
+      - name: Verify entry files parse on PHP 7.4
+        run: |
+          php -l pv-ms-offsite-backups.php
+          php -l uninstall.php
+
+  test:
+    needs: [validate]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-node@v7
+        with:
+          node-version-file: .nvmrc
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          coverage: none
+
+      - uses: ramsey/composer-install@v4
+
+      - name: Start wp-env test environment
+        run: npx --yes @wordpress/env@12 start --config=.wp-env.test.json
+
+      - name: PHPUnit (Multisite)
+        run: npx --yes @wordpress/env@12 run --config=.wp-env.test.json --env-cwd=wp-content/plugins/pv-ms-offsite-backups cli vendor/bin/phpunit
+
+  build-and-release:
+    needs: [validate, php74-entry-lint, test]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: shivammathur/setup-php@v2
+        with:
+          php-version: '8.4'
+          extensions: zip
+          coverage: none
+
+      - name: Build clean WordPress.org distribution directory and ZIP
+        run: php bin/build-dist.php
+
+      - name: Run WordPress Plugin Check on release build
+        uses: WordPress/plugin-check-action@v1
+        with:
+          build-dir: './dist/pv-ms-offsite-backups'
+
+      - name: Upload release ZIP artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pv-ms-offsite-backups-${{ needs.validate.outputs.version }}
+          path: dist/pv-ms-offsite-backups.zip
+
+      - name: Create or update GitHub Release with installable ZIP
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          VERSION: ${{ needs.validate.outputs.version }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          cp dist/pv-ms-offsite-backups.zip "dist/pv-ms-offsite-backups-${VERSION}.zip"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" dist/pv-ms-offsite-backups.zip "dist/pv-ms-offsite-backups-${VERSION}.zip" --clobber
+          else
+            FLAGS="--generate-notes"
+            if [ "${PRERELEASE}" = "true" ]; then
+              FLAGS="${FLAGS} --prerelease"
+            fi
+            gh release create "${TAG}" \
+              dist/pv-ms-offsite-backups.zip \
+              "dist/pv-ms-offsite-backups-${VERSION}.zip" \
+              --title "${TAG}" \
+              ${FLAGS}
+          fi
+
+      - name: Sync Composer built release branch (`release-built`)
+        if: needs.validate.outputs.prerelease == 'false'
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B release-built
+          mv .deploy.gitignore .gitignore
+          git rm -r -q --cached .
+          git add -A
+          git commit -q -m "Release ${{ needs.validate.outputs.tag }} (Composer built)"
+          git push --force origin release-built
+
+  deploy-wporg:
+    name: Deploy to WordPress.org SVN
+    needs: [validate, build-and-release]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - name: Check whether WordPress.org SVN secrets are configured
+        id: check-svn
+        env:
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}
+        run: |
+          if [ -n "${SVN_USERNAME}" ] && [ -n "${SVN_PASSWORD}" ]; then
+            echo "configured=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "configured=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::SVN_USERNAME / SVN_PASSWORD secrets are not set; skipping WordPress.org SVN deploy. Add those repository secrets once the plugin slug is approved on WordPress.org."
+          fi
+
+      - name: Deploy plugin to WordPress.org SVN
+        if: steps.check-svn.outputs.configured == 'true'
+        uses: 10up/action-wordpress-plugin-deploy@stable
+        with:
+          generate-zip: false
+          dry-run: ${{ needs.validate.outputs.dry_run == 'true' }}
+        env:
+          SLUG: pv-ms-offsite-backups
+          SVN_USERNAME: ${{ secrets.SVN_USERNAME }}
+          SVN_PASSWORD: ${{ secrets.SVN_PASSWORD }}

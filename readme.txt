@@ -1,0 +1,67 @@
+=== PV Multisite Offsite Backups ===
+Contributors: pluginverse, spenserhale
+Tags: multisite, s3, backups, media, wp-cli
+Requires at least: 6.9
+Tested up to: 7.2
+Requires PHP: 8.4
+Stable tag: 0.1.0
+License: GPL-3.0-or-later
+License URI: https://www.gnu.org/licenses/gpl-3.0.html
+
+Network-wide offsite media backup queue, zero-dependency S3 sender, and native WordPress media module for WordPress Multisite.
+
+== Description ==
+
+PV Multisite Offsite Backups is an enterprise, network-activated WordPress Multisite plugin that ships media uploads to Amazon S3 (or S3-compatible object storage) through a single shared network queue and zero-dependency Signature Version 4 sender.
+
+Designed for Multisite networks managed as code, it ships with no per-site settings screens and stores no S3 credentials in `wp_options`. All configuration, secrets, alerting, and downstream module integrations work through WordPress hooks under `pv/ms-offsite-backups/*`.
+
+= Key Features =
+
+* **Shared network-wide backup queue** (`{$wpdb->base_prefix}pv_ms_offsite_backup_queue`) with byte-exact S3 keys, atomic database deduplication, per-key in-flight serialization, atomic worker leases with renewal heartbeats, and opposite-intent superseding.
+* **Zero-dependency S3 sender**: hand-signed AWS Signature Version 4 client over WordPress's native HTTP API (`wp_remote_request`), supporting single-part PUT, bounded-memory Multipart Upload (compatible with PHP stream wrappers), `ListObjectsV2`, plain `DeleteObject`, and batch `DeleteObjects`.
+* **Versioned retention & pruning**: defaults to Glacier Instant Retrieval (`GLACIER_IR`) and SSE-S3 (`AES256`) with no `x-amz-acl` header. WordPress deletes issue plain S3 deletes (delete markers only, never deleting versions), working with S3 Versioning and a 90-day lifecycle rule.
+* **Operational safety rails**: configurable batch size, wall-clock time budget, retry cap (default 5 attempts before stopping and firing `item_exhausted`), 500-delete safety cap per run (parks deletes and fires `delete_cap_exceeded` while `put` backups continue), systemic-failure circuit breaker, and strict prefix + fail-closed site-existence checks before prefix deletion.
+* **Built-in native media module**: tracks `_wp_attached_file` originals on upload, edit/replace, and permanent delete, recording confirmed Unix timestamps in `backup_sent_at` attachment post meta.
+* **Site deletion pruning**: queues one `delete_prefix` for `wp-content/uploads/sites/<blog_id>/` when a subsite is deleted (`wp_delete_site`), leaving archived sites intact.
+* **WP-CLI command suite**: `wp pv-ms-offsite-backups status|list|backfill|process|failed|requeue|create-table`.
+* **Hook-first extensibility**: downstream plugins and site code add custom upload directories (form uploads, recordings, custom stores) to the shared queue without coupling to S3 or plugin classes.
+
+== Installation ==
+
+= From WordPress.org or ZIP =
+
+1. Upload the `pv-ms-offsite-backups` folder to `/wp-content/plugins/` (or install from Network Admin > Plugins > Add New).
+2. Network-activate the plugin in Network Admin > Plugins.
+3. Supply your S3 bucket, region, and least-privilege credentials via the `pv/ms-offsite-backups/s3_credentials` filter in an mu-plugin (reading from environment variables, constants, or a secrets vault).
+
+= Via Composer =
+
+Install a tagged release or track the compiled `main-built` branch from GitHub using `composer/installers`. See `readme.md` for full hook and WP-CLI documentation.
+
+== Frequently Asked Questions ==
+
+= Where is the settings page? =
+
+There is intentionally no settings screen. Multisite networks typically manage infrastructure settings as code, and S3 credentials should not live in `wp_options`. Configure the plugin through `pv/ms-offsite-backups/s3_credentials` and `pv/ms-offsite-backups/config` in an mu-plugin.
+
+= What IAM permissions does WordPress need? =
+
+Grant only `s3:PutObject`, `s3:AbortMultipartUpload`, `s3:ListBucket` (scoped to `wp-content/uploads/sites/*`), and `s3:DeleteObject`. Do not grant `s3:GetObject` or `s3:DeleteObjectVersion` to runtime credentials.
+
+= Does deleting an attachment or site permanently destroy the backup right away? =
+
+No. On a versioned S3 bucket, plain deletes write a delete marker and preserve object data as noncurrent versions until your S3 lifecycle rule expires them (recommended: 90 days for Glacier Instant Retrieval).
+
+= Does archiving a site delete its backup? =
+
+No. Archiving a site does not trigger `wp_delete_site`. Archived sites remain backed up and are included in `wp pv-ms-offsite-backups backfill --network`.
+
+= What happens when a run sees more than 500 deletes? =
+
+The sender parks delete operations for that run, logs a critical entry, and fires `pv/ms-offsite-backups/delete_cap_exceeded` while continuing to drain `put` backups. Inspect queued deletes with `wp pv-ms-offsite-backups list --operation=delete` and run `wp pv-ms-offsite-backups process --allow-mass-delete` for intentional cleanups.
+
+== Changelog ==
+
+= 0.1.0 =
+* Initial release: network-wide shared backup queue, zero-dependency AWS SigV4 S3 sender, native WordPress media module, subsite deletion prefix pruning, hook/filter API, and WP-CLI command suite.
