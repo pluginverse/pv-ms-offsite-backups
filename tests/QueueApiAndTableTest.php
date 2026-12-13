@@ -195,7 +195,7 @@ final class QueueApiAndTableTest extends WP_UnitTestCase {
 	public function test_case_variant_keys_stay_distinct_and_failed_conflicts_are_superseded(): void {
 		$subsite_id = self::factory()->blog->create();
 
-		// Case-variant S3 keys are distinct rows (byte-exact varbinary + dedupe hash).
+		// Case-variant S3 keys are distinct rows (utf8mb4_bin collation + dedupe hash).
 		$upper = QueueApi::enqueueItem( $subsite_id, '2026/12/Logo.jpg', 'native_media', '1' );
 		$lower = QueueApi::enqueueItem( $subsite_id, '2026/12/logo.jpg', 'native_media', '2' );
 		self::assertIsInt( $upper );

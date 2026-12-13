@@ -183,6 +183,7 @@ final class SigV4Signer {
 			];
 		}
 
+		// phpcs:ignore PluginCheck.CodeAnalysis.Offloading.OffloadedContent -- AWS S3 backup API endpoint hostname, not frontend asset offloading.
 		$domain_suffix = str_starts_with( $credentials->region, 'cn-' ) ? 'amazonaws.com.cn' : 'amazonaws.com';
 
 		// Fall back to path-style when the bucket name contains dots, because

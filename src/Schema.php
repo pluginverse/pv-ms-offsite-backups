@@ -11,8 +11,9 @@ use wpdb;
  * Network-wide database schema for the shared backup queue.
  *
  * The queue table lives under `$wpdb->base_prefix` so every site in a multisite
- * network shares one queue. `s3_key` is stored as `varbinary(1024)` so SQL
- * comparisons are byte-exact (case- and accent-sensitive, matching S3).
+ * network shares one queue. `s3_key` uses binary collation (`utf8mb4_bin`) so
+ * SQL comparisons are case- and accent-sensitive (matching S3) while staying
+ * compatible with both MySQL/MariaDB and SQLite (WordPress Playground).
  * `queued_dedupe_key` enforces atomic deduplication for `queued` rows while
  * permitting `processing` or `failed` rows to coexist (NULL in MySQL UNIQUE).
  *
@@ -24,7 +25,7 @@ final class Schema {
 	/**
 	 * Bump when the table schema changes so dbDelta() runs once per network.
 	 */
-	public const int VERSION = 2;
+	public const int VERSION = 3;
 
 	public const string VERSION_OPTION = 'pv_ms_offsite_backups_schema_version';
 
@@ -105,7 +106,7 @@ final class Schema {
   module varchar(64) NOT NULL,
   object_ref varchar(191) NOT NULL default '',
   relative_path varchar(1024) NOT NULL,
-  s3_key varbinary(1024) NOT NULL,
+  s3_key varchar(1024) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
   queued_dedupe_key char(64) default NULL,
   status varchar(20) NOT NULL default 'queued',
   attempts int(10) unsigned NOT NULL default '0',
@@ -145,11 +146,7 @@ final class Schema {
 	 */
 	public static function uninstall(): void {
 		$wpdb = self::db();
-		$drop = $wpdb->prepare( 'DROP TABLE IF EXISTS %i', self::queueTable() );
-
-		if ( null !== $drop ) {
-			$wpdb->query( $drop );
-		}
+		$wpdb->query( $wpdb->prepare( 'DROP TABLE IF EXISTS %i', self::queueTable() ) ?? '' );
 
 		delete_site_option( self::VERSION_OPTION );
 

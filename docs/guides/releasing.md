@@ -39,6 +39,19 @@ The plugin supports two clean distribution workflows with zero runtime Composer 
    - Updates `release-built` for Composer tracking
    - Deploys to WordPress.org SVN via `10up/action-wordpress-plugin-deploy@stable` (skipped with a notice until `SVN_USERNAME` and `SVN_PASSWORD` repository secrets are added; pre-release tags such as `v0.1.0-rc.1` always run with `dry-run: true`)
 
-## Updating WordPress.org banners, icons, and screenshots
+## Updating WordPress.org banners, icons, screenshots, and Live Preview blueprint
 
-Place WordPress.org directory assets (`banner-1544x500.png`, `icon-256x256.png`, `screenshot-1.png`, etc.) in `.wordpress-org/` on `main`. `.github/workflows/wporg-assets.yml` automatically syncs `.wordpress-org/` to SVN without cutting a code release once `SVN_USERNAME` and `SVN_PASSWORD` are configured.
+Place WordPress.org directory assets (`banner-1544x500.png`, `icon-256x256.png`, `screenshot-1.png`, etc.) and the WordPress Playground Live Preview blueprint (`blueprints/blueprint.json`) in `.wordpress-org/` on `main`. `.github/workflows/wporg-assets.yml` automatically syncs `.wordpress-org/` to SVN `/assets/` without cutting a code release once `SVN_USERNAME` and `SVN_PASSWORD` are configured.
+
+### Pre-submission checks (Plugin Check & WordPress Playground)
+
+Before submitting a release ZIP (`dist/pv-ms-offsite-backups.zip`) to WordPress.org:
+
+1. **Plugin Check (PCP)**: CI runs `WordPress/plugin-check-action@v1` on `dist/pv-ms-offsite-backups/`. To run the same scan locally inside `wp-env`:
+   ```sh
+   composer dist
+   composer test:start
+   npx --yes @wordpress/env@12 run --config=.wp-env.test.json cli wp plugin install plugin-check --activate
+   npx --yes @wordpress/env@12 run --config=.wp-env.test.json cli bash -lc 'rm -rf /tmp/pcp && mkdir -p /tmp/pcp && cp -R /var/www/html/wp-content/plugins/pv-ms-offsite-backups/dist/pv-ms-offsite-backups /tmp/pcp/pv-ms-offsite-backups && wp plugin check /tmp/pcp/pv-ms-offsite-backups --slug=pv-ms-offsite-backups --mode=new --categories=plugin_repo,security,general --require=./wp-content/plugins/plugin-check/cli.php'
+   ```
+2. **WordPress Playground Live Preview**: `.wordpress-org/blueprints/blueprint.json` enables Multisite, installs the plugin, network-activates it (`Network: true`), and opens Network Admin Plugins (`/wp-admin/network/plugins.php`) on PHP 8.4 + SQLite. To test a local build before publishing to WordPress.org, run `@wp-playground/cli` against `dist/pv-ms-offsite-backups/` with `--php=8.4 --site-url=http://playground.internal`. Once live on WordPress.org, enable public previews in the plugin's Advanced View.

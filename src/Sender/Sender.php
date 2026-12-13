@@ -711,26 +711,36 @@ final class Sender {
 	 * recording confirmation state.
 	 */
 	private static function notifyItemSent( QueueItem $item, SendResult $result ): void {
-		$hooks = [
-			'pv/ms-offsite-backups/item_sent/' . $item->module,
-			'pv/ms-offsite-backups/item_sent',
-		];
+		$module_hook = 'pv/ms-offsite-backups/item_sent/' . $item->module;
 
-		foreach ( $hooks as $hook ) {
-			try {
-				do_action( $hook, $item, $result );
-			} catch ( Throwable $e ) {
-				Logger::error(
-					sprintf( 'A %s listener threw an exception after S3 confirmed the operation.', $hook ),
-					[
-						'hook'      => $hook,
-						'item_id'   => $item->id,
-						'module'    => $item->module,
-						's3_key'    => $item->s3Key,
-						'exception' => $e->getMessage(),
-					]
-				);
-			}
+		try {
+			do_action( "pv/ms-offsite-backups/item_sent/{$item->module}", $item, $result );
+		} catch ( Throwable $e ) {
+			Logger::error(
+				sprintf( 'A %s listener threw an exception after S3 confirmed the operation.', $module_hook ),
+				[
+					'hook'      => $module_hook,
+					'item_id'   => $item->id,
+					'module'    => $item->module,
+					's3_key'    => $item->s3Key,
+					'exception' => $e->getMessage(),
+				]
+			);
+		}
+
+		try {
+			do_action( 'pv/ms-offsite-backups/item_sent', $item, $result );
+		} catch ( Throwable $e ) {
+			Logger::error(
+				'A pv/ms-offsite-backups/item_sent listener threw an exception after S3 confirmed the operation.',
+				[
+					'hook'      => 'pv/ms-offsite-backups/item_sent',
+					'item_id'   => $item->id,
+					'module'    => $item->module,
+					's3_key'    => $item->s3Key,
+					'exception' => $e->getMessage(),
+				]
+			);
 		}
 	}
 

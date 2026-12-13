@@ -6,7 +6,7 @@ Designed to be network-activated and configured entirely in code through WordPre
 
 ## Features
 
-- **Shared network-wide queue** (`{$wpdb->base_prefix}pv_ms_offsite_backup_queue`) with byte-exact `varbinary` S3 keys, atomic DB-enforced queued deduplication, per-key in-flight serialization, atomic worker leases with renewal heartbeats, and opposite-intent superseding.
+- **Shared network-wide queue** (`{$wpdb->base_prefix}pv_ms_offsite_backup_queue`) with binary-collated (`utf8mb4_bin`) S3 keys, atomic DB-enforced queued deduplication, per-key in-flight serialization, atomic worker leases with renewal heartbeats, and opposite-intent superseding.
 - **Single S3 sender** with a built-in AWS Signature Version 4 client over WordPress's HTTP API: supports single-part PUT, bounded-memory Multipart Upload for large files (compatible with PHP stream wrappers such as VIP File System), `ListObjectsV2` (`encoding-type=url`), plain `DeleteObject`, and batch `DeleteObjects`.
 - **Least-privilege versioned pruning**: WordPress deletes issue plain S3 deletes (delete markers only, never deleting object versions), relying on S3 Versioning + a 90-day lifecycle rule for retention.
 - **Safety rails**: per-run batch size, wall-clock time budget, retry cap (default 5 attempts before stopping and alerting), 500-delete safety cap per run (parks deletes and alerts while `put` backups keep running; overridable via WP-CLI `--allow-mass-delete`), systemic-failure circuit breaker, and strict prefix + fail-closed live site-existence verification before any `delete_prefix` runs.

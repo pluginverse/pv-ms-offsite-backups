@@ -68,32 +68,41 @@ final class QueueTable {
 			$failed_id = self::findFailedId( $blog_id, $operation, $module, $s3_key );
 
 			if ( null !== $failed_id ) {
-				$reset = self::writeIgnoreDuplicate(
-					'UPDATE %i SET status = %s, queued_dedupe_key = %s, object_ref = %s, relative_path = %s, attempts = 0, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s',
-					$table,
-					QueueStatus::Queued->value,
-					$dedupe_key,
-					$object_ref,
-					$relative_path,
-					'',
-					'',
-					'',
-					$now,
-					$failed_id,
-					QueueStatus::Failed->value
+				$suppressed = $wpdb->suppress_errors();
+				$updated    = $wpdb->query(
+					$wpdb->prepare(
+						'UPDATE %i SET status = %s, queued_dedupe_key = %s, object_ref = %s, relative_path = %s, attempts = 0, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s',
+						$table,
+						QueueStatus::Queued->value,
+						$dedupe_key,
+						$object_ref,
+						$relative_path,
+						'',
+						'',
+						'',
+						$now,
+						$failed_id,
+						QueueStatus::Failed->value
+					) ?? ''
 				);
+				$last_error = $wpdb->last_error;
+				$wpdb->suppress_errors( $suppressed );
 
-				if ( 'duplicate' === $reset ) {
-					$winner = self::findQueuedIdByDedupeKey( $dedupe_key );
+				if ( false === $updated ) {
+					if ( self::isDuplicateKeyError( $last_error ) ) {
+						$winner = self::findQueuedIdByDedupeKey( $dedupe_key );
 
-					if ( null !== $winner ) {
-						self::supersedeConflicting( $blog_id, $operation, $s3_key, $winner );
+						if ( null !== $winner ) {
+							self::supersedeConflicting( $blog_id, $operation, $s3_key, $winner );
 
-						return [ 'id' => $winner, 'created' => false ];
+							return [ 'id' => $winner, 'created' => false ];
+						}
 					}
-				} elseif ( $reset instanceof WP_Error ) {
-					return $reset;
-				} elseif ( $reset > 0 ) {
+
+					return new WP_Error( 'db_error', 'Could not reset failed backup queue item.', [ 'detail' => $last_error ] );
+				}
+
+				if ( $updated > 0 ) {
 					$superseded = self::supersedeConflicting( $blog_id, $operation, $s3_key, $failed_id );
 
 					if ( $superseded instanceof WP_Error ) {
@@ -107,26 +116,31 @@ final class QueueTable {
 
 		// Insert the replacement row BEFORE removing conflicting older rows so
 		// a failed insert never loses the previously accepted queue entry.
-		$inserted = self::write(
-			'INSERT IGNORE INTO %i (blog_id, operation, module, object_ref, relative_path, s3_key, queued_dedupe_key, status, attempts, last_error_code, last_error_message, lease_token, lease_until_gmt, created_gmt, updated_gmt) VALUES (%d, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, NULL, %s, %s)',
-			$table,
-			$blog_id,
-			$operation->value,
-			$module,
-			$object_ref,
-			$relative_path,
-			$s3_key,
-			$dedupe_key,
-			QueueStatus::Queued->value,
-			'',
-			'',
-			'',
-			$now,
-			$now
+		$suppressed = $wpdb->suppress_errors();
+		$inserted   = $wpdb->query(
+			$wpdb->prepare(
+				'INSERT IGNORE INTO %i (blog_id, operation, module, object_ref, relative_path, s3_key, queued_dedupe_key, status, attempts, last_error_code, last_error_message, lease_token, lease_until_gmt, created_gmt, updated_gmt) VALUES (%d, %s, %s, %s, %s, %s, %s, %s, 0, %s, %s, %s, NULL, %s, %s)',
+				$table,
+				$blog_id,
+				$operation->value,
+				$module,
+				$object_ref,
+				$relative_path,
+				$s3_key,
+				$dedupe_key,
+				QueueStatus::Queued->value,
+				'',
+				'',
+				'',
+				$now,
+				$now
+			) ?? ''
 		);
+		$last_error = $wpdb->last_error;
+		$wpdb->suppress_errors( $suppressed );
 
-		if ( $inserted instanceof WP_Error ) {
-			return $inserted;
+		if ( false === $inserted ) {
+			return new WP_Error( 'db_error', 'Could not insert backup queue item.', [ 'detail' => $last_error ] );
 		}
 
 		if ( 0 === $inserted ) {
@@ -268,9 +282,8 @@ final class QueueTable {
 
 			$values_sql = implode( ', ', $tuples );
 			$suppressed = $wpdb->suppress_errors();
-			$inserted   = $wpdb->query(
-				"INSERT IGNORE INTO {$table_sql} (blog_id, operation, module, object_ref, relative_path, s3_key, queued_dedupe_key, status, attempts, last_error_code, last_error_message, lease_token, lease_until_gmt, created_gmt, updated_gmt) VALUES {$values_sql}"
-			);
+			// phpcs:ignore WordPress.DB.PreparedSQL.InterpolatedNotPrepared -- Table identifier and every VALUES tuple are individually prepared above.
+			$inserted   = $wpdb->query( "INSERT IGNORE INTO {$table_sql} (blog_id, operation, module, object_ref, relative_path, s3_key, queued_dedupe_key, status, attempts, last_error_code, last_error_message, lease_token, lease_until_gmt, created_gmt, updated_gmt) VALUES {$values_sql}" );
 			$last_error = $wpdb->last_error;
 			$wpdb->suppress_errors( $suppressed );
 
@@ -285,24 +298,21 @@ final class QueueTable {
 
 			// Supersede conflicting queued/failed DELETE rows and stale failed
 			// PUT rows for all keys now safely present as queued PUTs.
-			$unique_keys  = array_values( array_unique( $keys ) );
-			$placeholders = implode( ', ', array_fill( 0, count( $unique_keys ), '%s' ) );
-
-			$wpdb->query(
-				(string) $wpdb->prepare(
-					"DELETE FROM %i WHERE blog_id = %d AND s3_key IN ({$placeholders}) AND ((operation = %s AND status IN (%s, %s)) OR (operation = %s AND status = %s))",
-					$table,
-					$blog_id,
-					...$unique_keys,
-					...[
+			foreach ( array_values( array_unique( $keys ) ) as $s3_key ) {
+				$wpdb->query(
+					$wpdb->prepare(
+						'DELETE FROM %i WHERE blog_id = %d AND s3_key = %s AND ((operation = %s AND status IN (%s, %s)) OR (operation = %s AND status = %s))',
+						$table,
+						$blog_id,
+						$s3_key,
 						Operation::Delete->value,
 						QueueStatus::Queued->value,
 						QueueStatus::Failed->value,
 						Operation::Put->value,
-						QueueStatus::Failed->value,
-					]
-				)
-			);
+						QueueStatus::Failed->value
+					) ?? ''
+				);
+			}
 		}
 
 		return [ 'queued' => $queued, 'skipped' => $skipped, 'errors' => $errors ];
@@ -330,40 +340,43 @@ final class QueueTable {
 	 * delete safety cap trips so backups keep running while deletes are parked).
 	 */
 	public static function nextRunnable( int $after_id = 0, ?string $module = null, bool $puts_only = false ): ?QueueItem {
-		$wpdb   = Schema::db();
-		$table  = Schema::queueTable();
-		$now    = self::now();
-		$where  = [ 'q.id > %d', '(q.status = %s OR (q.status = %s AND q.lease_until_gmt < %s))' ];
-		$params = [
-			$table,
-			max( 0, $after_id ),
-			QueueStatus::Queued->value,
-			QueueStatus::Processing->value,
-			$now,
-		];
-
-		if ( null !== $module && '' !== $module ) {
-			$where[]  = 'q.module = %s';
-			$params[] = $module;
-		}
-
-		if ( $puts_only ) {
-			$where[]  = 'q.operation = %s';
-			$params[] = Operation::Put->value;
-		}
-
-		// Serialize operations on the same (blog_id, s3_key): never start a
-		// follow-up PUT or DELETE while another worker holds a live lease on
-		// the exact same object key.
-		$where[]  = 'NOT EXISTS (SELECT 1 FROM %i AS p WHERE p.blog_id = q.blog_id AND p.s3_key = q.s3_key AND p.status = %s AND p.lease_until_gmt >= %s AND p.id <> q.id)';
-		$params[] = $table;
-		$params[] = QueueStatus::Processing->value;
-		$params[] = $now;
-
-		$where_sql = implode( ' AND ', $where );
+		$wpdb        = Schema::db();
+		$table       = Schema::queueTable();
+		$now         = self::now();
+		$module_val  = null !== $module ? trim( $module ) : '';
+		$puts_flag   = $puts_only ? 1 : 0;
 
 		$row = $wpdb->get_row(
-			$wpdb->prepare( "SELECT q.* FROM %i AS q WHERE {$where_sql} ORDER BY q.id ASC LIMIT 1", ...$params ),
+			$wpdb->prepare(
+				'SELECT q.* FROM %i AS q
+				 WHERE q.id > %d
+				   AND (q.status = %s OR (q.status = %s AND q.lease_until_gmt < %s))
+				   AND (%s = %s OR q.module = %s)
+				   AND (%d = 0 OR q.operation = %s)
+				   AND NOT EXISTS (
+				     SELECT 1 FROM %i AS p
+				     WHERE p.blog_id = q.blog_id
+				       AND p.s3_key = q.s3_key
+				       AND p.status = %s
+				       AND p.lease_until_gmt >= %s
+				       AND p.id <> q.id
+				   )
+				 ORDER BY q.id ASC
+				 LIMIT 1',
+				$table,
+				max( 0, $after_id ),
+				QueueStatus::Queued->value,
+				QueueStatus::Processing->value,
+				$now,
+				$module_val,
+				'',
+				$module_val,
+				$puts_flag,
+				Operation::Put->value,
+				$table,
+				QueueStatus::Processing->value,
+				$now
+			),
 			ARRAY_A
 		);
 
@@ -376,22 +389,27 @@ final class QueueTable {
 	 * assigning a unique lease token.
 	 */
 	public static function claim( int $id, int $lease_seconds ): ?string {
+		$wpdb  = Schema::db();
 		$now   = self::now();
 		$lease = self::now( max( 1, $lease_seconds ) );
 		$token = bin2hex( random_bytes( 16 ) );
 
-		$updated = self::write(
-			'UPDATE %i SET status = %s, queued_dedupe_key = NULL, attempts = attempts + 1, lease_token = %s, lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND (status = %s OR (status = %s AND lease_until_gmt < %s))',
-			Schema::queueTable(),
-			QueueStatus::Processing->value,
-			$token,
-			$lease,
-			$now,
-			$id,
-			QueueStatus::Queued->value,
-			QueueStatus::Processing->value,
-			$now
+		$suppressed = $wpdb->suppress_errors();
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET status = %s, queued_dedupe_key = NULL, attempts = attempts + 1, lease_token = %s, lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND (status = %s OR (status = %s AND lease_until_gmt < %s))',
+				Schema::queueTable(),
+				QueueStatus::Processing->value,
+				$token,
+				$lease,
+				$now,
+				$id,
+				QueueStatus::Queued->value,
+				QueueStatus::Processing->value,
+				$now
+			) ?? ''
 		);
+		$wpdb->suppress_errors( $suppressed );
 
 		return 1 === $updated ? $token : null;
 	}
@@ -401,18 +419,23 @@ final class QueueTable {
 	 * deletions. Returns false if another worker has already taken over.
 	 */
 	public static function renewLease( int $id, string $lease_token, int $lease_seconds ): bool {
+		$wpdb  = Schema::db();
 		$now   = self::now();
 		$lease = self::now( max( 1, $lease_seconds ) );
 
-		$updated = self::write(
-			'UPDATE %i SET lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
-			Schema::queueTable(),
-			$lease,
-			$now,
-			$id,
-			QueueStatus::Processing->value,
-			$lease_token
+		$suppressed = $wpdb->suppress_errors();
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
+				Schema::queueTable(),
+				$lease,
+				$now,
+				$id,
+				QueueStatus::Processing->value,
+				$lease_token
+			) ?? ''
 		);
+		$wpdb->suppress_errors( $suppressed );
 
 		return 1 === $updated || self::holdsLease( $id, $lease_token );
 	}
@@ -439,13 +462,18 @@ final class QueueTable {
 	 * Removes an item once S3 confirms the operation, verifying lease ownership.
 	 */
 	public static function deleteWithLease( int $id, string $lease_token ): bool {
-		$deleted = self::write(
-			'DELETE FROM %i WHERE id = %d AND status = %s AND lease_token = %s',
-			Schema::queueTable(),
-			$id,
-			QueueStatus::Processing->value,
-			$lease_token
+		$wpdb       = Schema::db();
+		$suppressed = $wpdb->suppress_errors();
+		$deleted    = $wpdb->query(
+			$wpdb->prepare(
+				'DELETE FROM %i WHERE id = %d AND status = %s AND lease_token = %s',
+				Schema::queueTable(),
+				$id,
+				QueueStatus::Processing->value,
+				$lease_token
+			) ?? ''
 		);
+		$wpdb->suppress_errors( $suppressed );
 
 		return 1 === $deleted;
 	}
@@ -461,23 +489,29 @@ final class QueueTable {
 		string $error_code,
 		string $error_message,
 	): bool {
+		$wpdb       = Schema::db();
 		$dedupe_key = self::dedupeKey( $item->blogId, $item->operation, $item->module, $item->s3Key );
 
-		$updated = self::writeIgnoreDuplicate(
-			'UPDATE %i SET status = %s, queued_dedupe_key = %s, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
-			Schema::queueTable(),
-			QueueStatus::Queued->value,
-			$dedupe_key,
-			substr( $error_code, 0, 100 ),
-			$error_message,
-			'',
-			self::now(),
-			$item->id,
-			QueueStatus::Processing->value,
-			$lease_token
+		$suppressed = $wpdb->suppress_errors();
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET status = %s, queued_dedupe_key = %s, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
+				Schema::queueTable(),
+				QueueStatus::Queued->value,
+				$dedupe_key,
+				substr( $error_code, 0, 100 ),
+				$error_message,
+				'',
+				self::now(),
+				$item->id,
+				QueueStatus::Processing->value,
+				$lease_token
+			) ?? ''
 		);
+		$last_error = $wpdb->last_error;
+		$wpdb->suppress_errors( $suppressed );
 
-		if ( 'duplicate' === $updated ) {
+		if ( false === $updated && self::isDuplicateKeyError( $last_error ) ) {
 			return self::deleteWithLease( $item->id, $lease_token );
 		}
 
@@ -489,21 +523,27 @@ final class QueueTable {
 	 * such as hitting the delete cap, time budget, or circuit breaker).
 	 */
 	public static function releaseWithoutPenalty( QueueItem $item, string $lease_token ): bool {
+		$wpdb       = Schema::db();
 		$dedupe_key = self::dedupeKey( $item->blogId, $item->operation, $item->module, $item->s3Key );
 
-		$updated = self::writeIgnoreDuplicate(
-			'UPDATE %i SET status = %s, queued_dedupe_key = %s, attempts = GREATEST(0, attempts - 1), lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
-			Schema::queueTable(),
-			QueueStatus::Queued->value,
-			$dedupe_key,
-			'',
-			self::now(),
-			$item->id,
-			QueueStatus::Processing->value,
-			$lease_token
+		$suppressed = $wpdb->suppress_errors();
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET status = %s, queued_dedupe_key = %s, attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
+				Schema::queueTable(),
+				QueueStatus::Queued->value,
+				$dedupe_key,
+				'',
+				self::now(),
+				$item->id,
+				QueueStatus::Processing->value,
+				$lease_token
+			) ?? ''
 		);
+		$last_error = $wpdb->last_error;
+		$wpdb->suppress_errors( $suppressed );
 
-		if ( 'duplicate' === $updated ) {
+		if ( false === $updated && self::isDuplicateKeyError( $last_error ) ) {
 			return self::deleteWithLease( $item->id, $lease_token );
 		}
 
@@ -520,18 +560,23 @@ final class QueueTable {
 		string $error_code,
 		string $error_message,
 	): bool {
-		$updated = self::write(
-			'UPDATE %i SET status = %s, queued_dedupe_key = NULL, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
-			Schema::queueTable(),
-			QueueStatus::Failed->value,
-			substr( $error_code, 0, 100 ),
-			$error_message,
-			'',
-			self::now(),
-			$id,
-			QueueStatus::Processing->value,
-			$lease_token
+		$wpdb       = Schema::db();
+		$suppressed = $wpdb->suppress_errors();
+		$updated    = $wpdb->query(
+			$wpdb->prepare(
+				'UPDATE %i SET status = %s, queued_dedupe_key = NULL, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
+				Schema::queueTable(),
+				QueueStatus::Failed->value,
+				substr( $error_code, 0, 100 ),
+				$error_message,
+				'',
+				self::now(),
+				$id,
+				QueueStatus::Processing->value,
+				$lease_token
+			) ?? ''
 		);
+		$wpdb->suppress_errors( $suppressed );
 
 		return 1 === $updated;
 	}
@@ -578,6 +623,7 @@ final class QueueTable {
 	 * @return int|WP_Error Number of items requeued.
 	 */
 	public static function requeueFailed( ?int $id = null, ?string $module = null, ?int $blog_id = null ): int|WP_Error {
+		$wpdb     = Schema::db();
 		$items    = self::listItems( QueueStatus::Failed, null, 1000, $module, $blog_id, $id );
 		$requeued = 0;
 		$now      = self::now();
@@ -586,26 +632,38 @@ final class QueueTable {
 		foreach ( $items as $item ) {
 			$dedupe_key = self::dedupeKey( $item->blogId, $item->operation, $item->module, $item->s3Key );
 
-			$updated = self::writeIgnoreDuplicate(
-				'UPDATE %i SET status = %s, queued_dedupe_key = %s, attempts = 0, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s',
-				$table,
-				QueueStatus::Queued->value,
-				$dedupe_key,
-				'',
-				'',
-				'',
-				$now,
-				$item->id,
-				QueueStatus::Failed->value
+			$suppressed = $wpdb->suppress_errors();
+			$updated    = $wpdb->query(
+				$wpdb->prepare(
+					'UPDATE %i SET status = %s, queued_dedupe_key = %s, attempts = 0, last_error_code = %s, last_error_message = %s, lease_token = %s, lease_until_gmt = NULL, updated_gmt = %s WHERE id = %d AND status = %s',
+					$table,
+					QueueStatus::Queued->value,
+					$dedupe_key,
+					'',
+					'',
+					'',
+					$now,
+					$item->id,
+					QueueStatus::Failed->value
+				) ?? ''
 			);
+			$last_error = $wpdb->last_error;
+			$wpdb->suppress_errors( $suppressed );
 
-			if ( 'duplicate' === $updated ) {
-				self::write( 'DELETE FROM %i WHERE id = %d AND status = %s', $table, $item->id, QueueStatus::Failed->value );
-				continue;
-			}
+			if ( false === $updated ) {
+				if ( self::isDuplicateKeyError( $last_error ) ) {
+					$wpdb->query(
+						$wpdb->prepare(
+							'DELETE FROM %i WHERE id = %d AND status = %s',
+							$table,
+							$item->id,
+							QueueStatus::Failed->value
+						) ?? ''
+					);
+					continue;
+				}
 
-			if ( $updated instanceof WP_Error ) {
-				return $updated;
+				return new WP_Error( 'db_error', 'Could not requeue failed item.', [ 'detail' => $last_error ] );
 			}
 
 			if ( $updated > 0 ) {
@@ -638,43 +696,42 @@ final class QueueTable {
 		?int $blog_id = null,
 		?int $id = null,
 	): array {
-		$wpdb   = Schema::db();
-		$table  = Schema::queueTable();
-		$limit  = max( 1, min( 1000, $limit ) );
-		$where  = [ '1 = 1' ];
-		$params = [ $table ];
-
-		if ( $status instanceof QueueStatus ) {
-			$where[]  = 'status = %s';
-			$params[] = $status->value;
-		}
-
-		if ( $operation instanceof Operation ) {
-			$where[]  = 'operation = %s';
-			$params[] = $operation->value;
-		}
-
-		if ( null !== $id ) {
-			$where[]  = 'id = %d';
-			$params[] = $id;
-		}
-
-		if ( null !== $module && '' !== $module ) {
-			$where[]  = 'module = %s';
-			$params[] = $module;
-		}
-
-		if ( null !== $blog_id ) {
-			$where[]  = 'blog_id = %d';
-			$params[] = $blog_id;
-		}
-
-		$params[]  = $limit;
-		$where_sql = implode( ' AND ', $where );
+		$wpdb          = Schema::db();
+		$table         = Schema::queueTable();
+		$limit         = max( 1, min( 1000, $limit ) );
+		$status_val    = $status instanceof QueueStatus ? $status->value : '';
+		$operation_val = $operation instanceof Operation ? $operation->value : '';
+		$module_val    = null !== $module ? trim( $module ) : '';
+		$id_val        = null !== $id && $id > 0 ? $id : 0;
+		$blog_val      = null !== $blog_id && $blog_id > 0 ? $blog_id : 0;
 
 		/** @var list<array<string, mixed>> $rows */
 		$rows = $wpdb->get_results(
-			$wpdb->prepare( "SELECT * FROM %i WHERE {$where_sql} ORDER BY id ASC LIMIT %d", ...$params ),
+			$wpdb->prepare(
+				'SELECT * FROM %i
+				 WHERE (%s = %s OR status = %s)
+				   AND (%s = %s OR operation = %s)
+				   AND (%d = 0 OR id = %d)
+				   AND (%s = %s OR module = %s)
+				   AND (%d = 0 OR blog_id = %d)
+				 ORDER BY id ASC
+				 LIMIT %d',
+				$table,
+				$status_val,
+				'',
+				$status_val,
+				$operation_val,
+				'',
+				$operation_val,
+				$id_val,
+				$id_val,
+				$module_val,
+				'',
+				$module_val,
+				$blog_val,
+				$blog_val,
+				$limit
+			),
 			ARRAY_A
 		);
 
@@ -826,44 +883,59 @@ final class QueueTable {
 		string $s3_key,
 		int $keep_id,
 	): int|WP_Error {
-		$table = Schema::queueTable();
+		$wpdb       = Schema::db();
+		$table      = Schema::queueTable();
+		$suppressed = $wpdb->suppress_errors();
 
 		if ( Operation::Delete === $operation ) {
-			return self::write(
-				'DELETE FROM %i WHERE blog_id = %d AND operation = %s AND s3_key = %s AND status IN (%s, %s) AND id <> %d',
-				$table,
-				$blog_id,
-				Operation::Put->value,
-				$s3_key,
-				QueueStatus::Queued->value,
-				QueueStatus::Failed->value,
-				$keep_id
+			$result = $wpdb->query(
+				$wpdb->prepare(
+					'DELETE FROM %i WHERE blog_id = %d AND operation = %s AND s3_key = %s AND status IN (%s, %s) AND id <> %d',
+					$table,
+					$blog_id,
+					Operation::Put->value,
+					$s3_key,
+					QueueStatus::Queued->value,
+					QueueStatus::Failed->value,
+					$keep_id
+				) ?? ''
+			);
+		} elseif ( Operation::Put === $operation ) {
+			$result = $wpdb->query(
+				$wpdb->prepare(
+					'DELETE FROM %i WHERE blog_id = %d AND operation = %s AND s3_key = %s AND status IN (%s, %s) AND id <> %d',
+					$table,
+					$blog_id,
+					Operation::Delete->value,
+					$s3_key,
+					QueueStatus::Queued->value,
+					QueueStatus::Failed->value,
+					$keep_id
+				) ?? ''
+			);
+		} else {
+			$result = $wpdb->query(
+				$wpdb->prepare(
+					'DELETE FROM %i WHERE blog_id = %d AND operation IN (%s, %s) AND status IN (%s, %s) AND id <> %d',
+					$table,
+					$blog_id,
+					Operation::Put->value,
+					Operation::Delete->value,
+					QueueStatus::Queued->value,
+					QueueStatus::Failed->value,
+					$keep_id
+				) ?? ''
 			);
 		}
 
-		if ( Operation::Put === $operation ) {
-			return self::write(
-				'DELETE FROM %i WHERE blog_id = %d AND operation = %s AND s3_key = %s AND status IN (%s, %s) AND id <> %d',
-				$table,
-				$blog_id,
-				Operation::Delete->value,
-				$s3_key,
-				QueueStatus::Queued->value,
-				QueueStatus::Failed->value,
-				$keep_id
-			);
+		$last_error = $wpdb->last_error;
+		$wpdb->suppress_errors( $suppressed );
+
+		if ( false === $result ) {
+			return new WP_Error( 'db_error', 'Could not supersede conflicting backup queue items.', [ 'detail' => $last_error ] );
 		}
 
-		return self::write(
-			'DELETE FROM %i WHERE blog_id = %d AND operation IN (%s, %s) AND status IN (%s, %s) AND id <> %d',
-			$table,
-			$blog_id,
-			Operation::Put->value,
-			Operation::Delete->value,
-			QueueStatus::Queued->value,
-			QueueStatus::Failed->value,
-			$keep_id
-		);
+		return (int) $result;
 	}
 
 	private static function findQueuedIdByDedupeKey( string $dedupe_key ): ?int {
@@ -898,60 +970,7 @@ final class QueueTable {
 		return is_numeric( $id ) ? (int) $id : null;
 	}
 
-	/**
-	 * Executes a prepared write, returning `'duplicate'` when a unique key
-	 * constraint (`Duplicate entry`) collides with a concurrent row.
-	 *
-	 * @param literal-string $query
-	 *
-	 * @return int|'duplicate'|WP_Error
-	 */
-	private static function writeIgnoreDuplicate( string $query, string|int ...$args ): int|string|WP_Error {
-		$wpdb = Schema::db();
-		$sql  = $wpdb->prepare( $query, ...$args );
-
-		if ( null === $sql ) {
-			return new WP_Error( 'db_error', 'Could not prepare backup queue query.' );
-		}
-
-		$suppressed = $wpdb->suppress_errors();
-		$result     = $wpdb->query( $sql );
-		$last_error = $wpdb->last_error;
-		$wpdb->suppress_errors( $suppressed );
-
-		if ( false === $result ) {
-			if ( str_contains( $last_error, 'Duplicate entry' ) ) {
-				return 'duplicate';
-			}
-
-			return new WP_Error( 'db_error', 'Could not update backup queue.', [ 'detail' => $last_error ] );
-		}
-
-		return (int) $result;
-	}
-
-	/**
-	 * Executes one prepared write and returns affected row count.
-	 *
-	 * @param literal-string $query
-	 */
-	private static function write( string $query, string|int ...$args ): int|WP_Error {
-		$wpdb = Schema::db();
-		$sql  = $wpdb->prepare( $query, ...$args );
-
-		if ( null === $sql ) {
-			return new WP_Error( 'db_error', 'Could not prepare backup queue query.' );
-		}
-
-		$suppressed = $wpdb->suppress_errors();
-		$result     = $wpdb->query( $sql );
-		$last_error = $wpdb->last_error;
-		$wpdb->suppress_errors( $suppressed );
-
-		if ( false === $result ) {
-			return new WP_Error( 'db_error', 'Could not update backup queue.', [ 'detail' => $last_error ] );
-		}
-
-		return (int) $result;
+	private static function isDuplicateKeyError( string $error ): bool {
+		return str_contains( $error, 'Duplicate entry' ) || str_contains( $error, 'UNIQUE constraint failed' );
 	}
 }

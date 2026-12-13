@@ -4,7 +4,9 @@ declare(strict_types=1);
 
 namespace PV\MsOffsiteBackups\S3;
 
+use RuntimeException;
 use SimpleXMLElement;
+use SplFileObject;
 use Throwable;
 use WP_Error;
 
@@ -77,21 +79,21 @@ final readonly class S3Client {
 			);
 		}
 
-		$handle = @fopen( $local_path, 'rb' );
-
-		if ( false === $handle ) {
+		try {
+			$file = new SplFileObject( $local_path, 'rb' );
+		} catch ( RuntimeException $e ) {
 			return new WP_Error(
 				'file_unreadable',
 				'Could not open source file for reading.',
-				[ 'path' => $local_path, 's3_key' => $key ]
+				[ 'path' => $local_path, 's3_key' => $key, 'detail' => $e->getMessage() ]
 			);
 		}
 
 		try {
-			$expected_size = $this->streamSize( $handle, $local_path );
+			$expected_size = $this->streamSize( $file, $local_path );
 
 			if ( null !== $expected_size && $expected_size > $this->credentials->multipartThreshold ) {
-				return $this->putStreamMultipart( $key, $handle, $content_type, $extra_headers, '', $expected_size, $on_part_uploaded );
+				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, '', $expected_size, $on_part_uploaded );
 			}
 
 			// Bound the probe buffer for unknown-size streams to the smaller of
@@ -100,14 +102,14 @@ final readonly class S3Client {
 				? $this->credentials->multipartThreshold
 				: min( $this->credentials->multipartThreshold, $this->credentials->multipartChunkSize );
 
-			$initial = $this->readExactBytes( $handle, $probe_limit + 1 );
+			$initial = $this->readExactBytes( $file, $probe_limit + 1 );
 
 			if ( $initial instanceof WP_Error ) {
 				return $initial;
 			}
 
 			if ( strlen( $initial ) > $probe_limit ) {
-				return $this->putStreamMultipart( $key, $handle, $content_type, $extra_headers, $initial, $expected_size, $on_part_uploaded );
+				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, $initial, $expected_size, $on_part_uploaded );
 			}
 
 			if ( null !== $expected_size && strlen( $initial ) !== $expected_size ) {
@@ -120,7 +122,7 @@ final readonly class S3Client {
 
 			return $this->putObject( $key, $initial, $content_type, $extra_headers );
 		} finally {
-			fclose( $handle );
+			$file = null;
 		}
 	}
 
@@ -241,7 +243,7 @@ final readonly class S3Client {
 		$errors  = [];
 
 		foreach ( array_chunk( $keys, self::MAX_BATCH_DELETE_KEYS ) as $chunk ) {
-			$xml_parts = [ '<?xml version="1.0" encoding="UTF-8"?><Delete xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Quiet>true</Quiet>' ];
+			$xml_parts = [ '<?xml version="1.0" encoding="UTF-8"?><Delete><Quiet>true</Quiet>' ];
 
 			foreach ( $chunk as $key ) {
 				$escaped     = str_replace( "\r", '&#13;', htmlspecialchars( $key, ENT_XML1 | ENT_QUOTES, 'UTF-8' ) );
@@ -391,16 +393,15 @@ final readonly class S3Client {
 	}
 
 	/**
-	 * Streams an open handle to S3 via Multipart Upload, verifying total bytes
-	 * sent against expected size and aborting cleanly on any error or lost lease.
+	 * Streams an open file object to S3 via Multipart Upload, verifying total
+	 * bytes sent against expected size and aborting cleanly on any error or lost lease.
 	 *
-	 * @param resource                 $handle
 	 * @param array<string, string>    $extra_headers
 	 * @param null|callable(int): bool $on_part_uploaded
 	 */
 	private function putStreamMultipart(
 		string $key,
-		mixed $handle,
+		SplFileObject $file,
 		string $content_type,
 		array $extra_headers,
 		string $buffer = '',
@@ -430,9 +431,9 @@ final readonly class S3Client {
 
 		try {
 			while ( true ) {
-				if ( strlen( $buffer ) < $chunk_size && ! feof( $handle ) ) {
+				if ( strlen( $buffer ) < $chunk_size && ! $file->eof() ) {
 					$needed = $chunk_size - strlen( $buffer );
-					$read   = $this->readExactBytes( $handle, $needed );
+					$read   = $this->readExactBytes( $file, $needed );
 
 					if ( $read instanceof WP_Error ) {
 						$this->abortMultipartUpload( $key, $upload_id );
@@ -578,7 +579,7 @@ final readonly class S3Client {
 	 * @param list<array{part_number: int, etag: string}> $parts
 	 */
 	private function completeMultipartUpload( string $key, string $upload_id, array $parts ): S3Response|WP_Error {
-		$xml_parts = [ '<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload xmlns="http://s3.amazonaws.com/doc/2006-03-01/">' ];
+		$xml_parts = [ '<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUpload>' ];
 
 		foreach ( $parts as $part ) {
 			$escaped_etag = htmlspecialchars( $part['etag'], ENT_XML1 | ENT_QUOTES, 'UTF-8' );
@@ -754,25 +755,23 @@ final readonly class S3Client {
 	}
 
 	/**
-	 * Reads up to `$bytes` bytes from a stream, looping past short `fread()`
-	 * returns and failing explicitly on `fread() === false` or stalled reads
-	 * before EOF so partial files are never uploaded as complete.
-	 *
-	 * @param resource $handle
+	 * Reads up to `$bytes` bytes from a file object, looping past short reads
+	 * and failing explicitly on read errors or stalled reads before EOF so
+	 * partial files are never uploaded as complete.
 	 */
-	private function readExactBytes( mixed $handle, int $bytes ): string|WP_Error {
+	private function readExactBytes( SplFileObject $file, int $bytes ): string|WP_Error {
 		$buffer      = '';
 		$empty_reads = 0;
 
-		while ( strlen( $buffer ) < $bytes && ! feof( $handle ) ) {
-			$chunk = @fread( $handle, max( 1, min( 65536, $bytes - strlen( $buffer ) ) ) );
+		while ( strlen( $buffer ) < $bytes && ! $file->eof() ) {
+			$chunk = $file->fread( max( 1, min( 65536, $bytes - strlen( $buffer ) ) ) );
 
 			if ( false === $chunk ) {
 				return new WP_Error( 'file_read_error', 'Failed reading bytes from source file stream.' );
 			}
 
 			if ( '' === $chunk ) {
-				if ( feof( $handle ) ) {
+				if ( $file->eof() ) {
 					break;
 				}
 				$empty_reads++;
@@ -789,14 +788,15 @@ final readonly class S3Client {
 		return $buffer;
 	}
 
-	/**
-	 * @param resource $handle
-	 */
-	private function streamSize( mixed $handle, string $path ): ?int {
-		$stat = @fstat( $handle );
+	private function streamSize( SplFileObject $file, string $path ): ?int {
+		try {
+			$stat = $file->fstat();
 
-		if ( is_array( $stat ) && $stat['size'] >= 0 ) {
-			return $stat['size'];
+			if ( $stat['size'] >= 0 ) {
+				return $stat['size'];
+			}
+		} catch ( \RuntimeException ) {
+			// Fall back to filesize() below.
 		}
 
 		$size = @filesize( $path );
