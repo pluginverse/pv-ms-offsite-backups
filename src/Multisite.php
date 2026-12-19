@@ -89,9 +89,9 @@ final class Multisite {
 	 * On a cold network, WP_Network otherwise persists its main_site discovery
 	 * as a side effect of get_main_site_id(). Supply that same lookup in memory.
 	 */
-	public static function readMainSiteDefault( mixed $default, string $option, int $network_id ): mixed {
+	public static function readMainSiteDefault( mixed $default, string $option = 'main_site', int $network_id = 0 ): mixed {
 		unset( $option );
-		if ( false !== $default || ! doing_filter( 'pv/ms-offsite-backups/resolve_s3_key' ) ) {
+		if ( false !== $default || $network_id <= 0 || ! doing_filter( 'pv/ms-offsite-backups/resolve_s3_key' ) ) {
 			return $default;
 		}
 

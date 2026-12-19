@@ -102,6 +102,55 @@ final class QueueApiAndTableTest extends WP_UnitTestCase {
 		self::assertSame( $resolved, QueueTable::get( $item_id )?->s3Key );
 	}
 
+	public function test_lookup_and_queue_filters_normalize_once_and_use_identical_keys(): void {
+		self::assertFalse( apply_filters( 'default_site_option_main_site', false ) );
+		$paths = [];
+		add_filter(
+			'pv/ms-offsite-backups/s3_key',
+			static function ( string $key, int $site, string $path ) use ( &$paths ): string {
+				$paths[] = $path;
+				return "custom/{$site}/{$key}";
+			},
+			10,
+			3
+		);
+
+		$path = '/ / /photo.jpg';
+		$item = [ 'blog_id' => 12, 'relative_path' => $path, 'module' => 'custom_module' ];
+		$key  = apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, 12, $path, 'custom_module' );
+		self::assertSame( 'custom/12/wp-content/uploads/sites/12/photo.jpg', $key );
+		$id = apply_filters( 'pv/ms-offsite-backups/queue_item', null, $item );
+		self::assertIsInt( $id );
+		$queued = QueueTable::get( $id );
+		self::assertInstanceOf( QueueItem::class, $queued );
+		self::assertSame( $key, $queued->s3Key );
+		self::assertSame( 'photo.jpg', $queued->relativePath );
+		$batch = apply_filters( 'pv/ms-offsite-backups/queue_many', null, [ $item ] );
+		self::assertSame( [ 'queued' => 0, 'skipped' => 1, 'errors' => [] ], $batch );
+		self::assertSame( [ 'photo.jpg', 'photo.jpg', 'photo.jpg' ], $paths );
+		foreach ( [ '/ / /../escape', '/ / /https://invalid/file', '/ / /' ] as $bad ) {
+			self::assertInstanceOf( WP_Error::class, apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, 12, $bad ) );
+			self::assertInstanceOf( WP_Error::class, apply_filters( 'pv/ms-offsite-backups/queue_item', null, [ 'relative_path' => $bad ] + $item ) );
+		}
+	}
+
+	public function test_expired_lease_cannot_be_renewed_or_confirmed(): void {
+		$id = QueueApi::enqueueItem( 12, 'expired.jpg', 'custom_module' );
+		self::assertIsInt( $id );
+		$token = QueueTable::claim( $id, 300 );
+		self::assertIsString( $token );
+		self::assertTrue( QueueTable::holdsLease( $id, $token ) );
+		self::assertTrue( QueueTable::renewLease( $id, $token, 300 ) );
+		Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -10 ) ], [ 'id' => $id ] );
+		self::assertFalse( QueueTable::holdsLease( $id, $token ) );
+		self::assertFalse( QueueTable::renewLease( $id, $token, 300 ) );
+		$next = QueueTable::claim( $id, 300 );
+		self::assertIsString( $next );
+		self::assertNotSame( $token, $next );
+		self::assertFalse( QueueTable::renewLease( $id, $token, 300 ) );
+		self::assertTrue( QueueTable::holdsLease( $id, $next ) );
+	}
+
 	public function test_site_status_is_exact_complete_and_read_only(): void {
 		$batch = [];
 		for ( $i = 1; $i <= 1001; $i++ ) {

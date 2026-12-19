@@ -20,7 +20,7 @@ final class PathResolver {
 	 * Normalizes and validates a file path relative to a site's uploads directory.
 	 */
 	public static function normalizeRelativePath( string $path ): string|WP_Error {
-		$trimmed = ltrim( trim( $path ), '/' );
+		$trimmed = ltrim( trim( $path ), '/ ' );
 
 		$message = match ( true ) {
 			'' === $trimmed                                   => 'Relative upload path must not be empty.',

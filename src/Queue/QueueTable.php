@@ -424,8 +424,8 @@ final class QueueTable {
 	}
 
 	/**
-	 * Extends an active lease during long multipart uploads or multi-page prefix
-	 * deletions. Returns false if another worker has already taken over.
+	 * Extends a live lease before an HTTP attempt. MySQL can report zero affected
+	 * rows for an unchanged timestamp, but a failed UPDATE must stop the worker.
 	 */
 	public static function renewLease( int $id, string $lease_token, int $lease_seconds ): bool {
 		$wpdb  = Schema::db();
@@ -447,7 +447,7 @@ final class QueueTable {
 		);
 		$wpdb->suppress_errors( $suppressed );
 
-		return 1 === $updated || self::holdsLease( $id, $lease_token );
+		return 1 === $updated || ( 0 === $updated && self::holdsLease( $id, $lease_token ) );
 	}
 
 	/**

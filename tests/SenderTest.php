@@ -138,6 +138,169 @@ final class SenderTest extends WP_UnitTestCase {
 		self::assertNull( $delete->sha256 );
 	}
 
+	/** @return array<string, array{Operation, bool, list<string>}> */
+	public static function slowOperations(): array {
+		return [
+			'single PUT' => [ Operation::Put, false, [ 'PUT' ] ],
+			'multipart'  => [ Operation::Put, true, [ 'POST', 'PUT', 'PUT', 'POST' ] ],
+			'delete'     => [ Operation::Delete, false, [ 'DELETE' ] ],
+			'prefix'     => [ Operation::DeletePrefix, false, [ 'GET', 'POST' ] ],
+		];
+	}
+
+	/**
+	 * @dataProvider slowOperations
+	 * @param list<string> $methods
+	 */
+	public function test_renewal_covers_every_attempt_even_when_retries_outlast_initial_lease( Operation $operation, bool $multipart, array $methods ): void {
+		$site = get_current_blog_id();
+		$body = $multipart ? str_repeat( 'x', Config::MIN_MULTIPART_BYTES ) . 'tail' : 'short';
+		if ( Operation::Put === $operation ) {
+			$this->writeSiteUpload( $site, 'slow.bin', $body );
+		}
+		$id = Operation::DeletePrefix === $operation
+			? QueueApi::enqueueDeletePrefix( 987654 )
+			: QueueApi::enqueueItem( $site, 'slow.bin', 'custom_module', '', $operation );
+		self::assertIsInt( $id );
+		$events = [];
+		add_action( 'pv/ms-offsite-backups/item_sent', static function ( QueueItem $item, SendResult $result ) use ( &$events ): void {
+			$events[] = $result;
+		}, 10, 2 );
+		add_filter( 'pv/ms-offsite-backups/s3_credentials', static fn ( array $creds ): array => [ 'http_max_retries' => 2 ] + $creds, 20 );
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request, int $attempt ) use ( $id ): S3Response {
+				$this->s3Requests[] = $request;
+				// Simulate 120s + 120s + 70s per operation without a real wait.
+				$wpdb = Schema::db();
+				$wpdb->query( $wpdb->prepare(
+					'UPDATE %i SET lease_until_gmt = DATE_SUB(lease_until_gmt, INTERVAL %d SECOND) WHERE id = %d',
+					Schema::queueTable(),
+					$attempt < 3 ? 120 : 70,
+					$id
+				) ?? '' );
+				if ( $attempt < 3 ) {
+					return new S3Response( 503, [], '' );
+				}
+				$xml = match ( true ) {
+					str_contains( $request->url, 'uploads=' ) => '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>',
+					'GET' === $request->method => '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>wp-content/uploads/sites/987654/a.jpg</Key></Contents></ListBucketResult>',
+					str_contains( $request->url, 'delete=' ) => '<DeleteResult/>',
+					'POST' === $request->method => '<CompleteMultipartUploadResult><ETag>final</ETag></CompleteMultipartUploadResult>',
+					default => '',
+				};
+				return new S3Response( 200, [ 'etag' => 'ok' ], $xml );
+			},
+			10,
+			3
+		);
+
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( 1, $run->succeeded );
+		self::assertNull( QueueTable::get( $id ) );
+		self::assertCount( 1, $events );
+		self::assertSame( Operation::Put === $operation ? hash( 'sha256', $body ) : null, $events[0]->sha256 );
+		$attempts = array_map( static fn ( string $method ): array => [ $method, $method, $method ], $methods );
+		self::assertSame( $attempts, array_chunk( array_column( $this->s3Requests, 'method' ), 3 ) );
+	}
+
+	public function test_worker_extends_short_lease_for_filtered_timeout_and_warns(): void {
+		$id = QueueApi::enqueueItem( get_current_blog_id(), 'slow.jpg', 'custom_module', '', Operation::Delete );
+		self::assertIsInt( $id );
+		add_filter( 'pv/ms-offsite-backups/config', static fn ( array $config ): array => [ 'lease_seconds' => 30, 'log_level' => 4 ] + $config );
+		Config::reset();
+		add_filter( 'pv/ms-offsite-backups/s3_credentials', static fn ( array $creds ): array => [ 'request_timeout' => 400 ] + $creds, 20 );
+		$warnings = [];
+		add_action( 'pv/ms-offsite-backups/log', static function ( string $level, string $message, array $context ) use ( &$warnings ): void {
+			$warnings[] = [ $level, $context ];
+		}, 10, 3 );
+		$until = null;
+		add_filter( 'pv/ms-offsite-backups/s3_pre_http_request', static function () use ( $id, &$until ): S3Response {
+			$until = QueueTable::get( $id )?->leaseUntilGmt;
+			return new S3Response( 204, [], '' );
+		} );
+		$minimum = QueueTable::now( 415 );
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( 1, $run->succeeded );
+		self::assertGreaterThanOrEqual( $minimum, $until );
+		self::assertContains( [ 'warning', [ 'lease_seconds' => 30, 'effective_lease_seconds' => 415 ] ], $warnings );
+	}
+
+	/** @return array<string, array{Operation, string, list<string>, int}> */
+	public static function leaseLoss(): array {
+		return [
+			'PUT expires in flight'        => [ Operation::Put, 'expired', [ 'PUT' ], 0 ],
+			'PUT expires before retry'     => [ Operation::Put, 'retry', [ 'PUT' ], 0 ],
+			'delete expires in flight'     => [ Operation::Delete, 'expired', [ 'DELETE' ], 1 ],
+			'delete reclaimed in flight'   => [ Operation::Delete, 'reclaimed', [ 'DELETE' ], 1 ],
+			'prefix expires after listing' => [ Operation::DeletePrefix, 'list', [ 'GET' ], 0 ],
+			'prefix expires after delete'  => [ Operation::DeletePrefix, 'expired', [ 'GET', 'POST' ], 1 ],
+			'prefix reclaimed in flight'   => [ Operation::DeletePrefix, 'reclaimed', [ 'GET', 'POST' ], 1 ],
+		];
+	}
+
+	/**
+	 * @dataProvider leaseLoss
+	 * @param list<string> $methods
+	 */
+	public function test_lease_loss_suppresses_events_and_never_replays_a_confirmed_delete( Operation $operation, string $when, array $methods, int $deleted ): void {
+		$site = get_current_blog_id();
+		if ( Operation::Put === $operation ) {
+			$this->writeSiteUpload( $site, 'lost.bin', 'test' );
+		}
+		$id = Operation::DeletePrefix === $operation
+			? QueueApi::enqueueDeletePrefix( 987654, 'custom_module' )
+			: QueueApi::enqueueItem( $site, 'lost.bin', 'custom_module', '', $operation );
+		self::assertIsInt( $id );
+		$events = 0;
+		foreach ( [ 'item_sent', 'item_sent/custom_module' ] as $hook ) {
+			add_action( 'pv/ms-offsite-backups/' . $hook, static function () use ( &$events ): void {
+				$events++;
+			} );
+		}
+		add_filter( 'pv/ms-offsite-backups/s3_credentials', static fn ( array $creds ): array => [ 'http_max_retries' => 2 ] + $creds, 20 );
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request ) use ( $id, $when ): S3Response {
+				$this->s3Requests[] = $request;
+				if ( 'GET' !== $request->method || 'list' === $when ) {
+					Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -5 ) ], [ 'id' => $id ] );
+					if ( 'reclaimed' === $when ) {
+						QueueTable::claim( $id, 300 );
+					}
+				}
+				if ( 'GET' === $request->method ) {
+					return new S3Response( 200, [], '<ListBucketResult><IsTruncated>false</IsTruncated><Contents><Key>wp-content/uploads/sites/987654/a.jpg</Key></Contents></ListBucketResult>' );
+				}
+				return new S3Response( 'retry' === $when ? 503 : 200, [], 'POST' === $request->method ? '<DeleteResult/>' : '' );
+			},
+			10,
+			2
+		);
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( $methods, array_column( $this->s3Requests, 'method' ) );
+		self::assertSame( 0, $events );
+		self::assertSame( $deleted, $run->deletedObjects );
+		if ( $deleted > 0 && 'expired' === $when ) {
+			self::assertNull( QueueTable::get( $id ) );
+			self::assertSame( 1, $run->succeeded );
+			return;
+		}
+		self::assertSame( 0, $run->succeeded );
+		$pending = QueueTable::get( $id );
+		self::assertInstanceOf( QueueItem::class, $pending );
+		self::assertSame( QueueStatus::Processing, $pending->status );
+		if ( 'reclaimed' === $when ) {
+			self::assertSame( 2, $pending->attempts );
+			self::assertNull( QueueTable::claim( $id, 300 ) );
+		} else {
+			self::assertIsString( QueueTable::claim( $id, 300 ) );
+		}
+	}
+
 	/** @return array<string, array{string, list<string>}> */
 	public static function multipartOutcomes(): array {
 		$complete = [ 'POST', 'PUT', 'PUT', 'POST' ];
@@ -588,6 +751,23 @@ final class SenderTest extends WP_UnitTestCase {
 		self::assertNull( QueueTable::get( $put_id ) ); // PUT succeeded!
 		self::assertSame( 3, QueueTable::stats()->queued ); // All 3 deletes stayed parked!
 		self::assertSame( 1, $this->s3RequestCount() );
+	}
+
+	public function test_lease_takeover_in_module_listener_suppresses_global_notification(): void {
+		$site = get_current_blog_id();
+		$this->writeSiteUpload( $site, 'listener.bin', 'ok' );
+		$id = QueueApi::enqueueItem( $site, 'listener.bin', 'custom_module' );
+		self::assertIsInt( $id );
+		$global_calls = did_action( 'pv/ms-offsite-backups/item_sent' );
+		add_filter( 'pv/ms-offsite-backups/s3_pre_http_request', static fn (): S3Response => new S3Response( 200, [], '' ) );
+		add_action( 'pv/ms-offsite-backups/item_sent/custom_module', static function ( QueueItem $item ): void {
+			Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -5 ) ], [ 'id' => $item->id ] );
+			QueueTable::claim( $item->id, 300 );
+		} );
+
+		Sender::processQueue();
+		self::assertSame( $global_calls, did_action( 'pv/ms-offsite-backups/item_sent' ) );
+		self::assertSame( 2, QueueTable::get( $id )?->attempts );
 	}
 
 	public function test_global_item_sent_exception_does_not_suppress_module_confirmation(): void {

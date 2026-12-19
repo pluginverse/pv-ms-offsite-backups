@@ -13,6 +13,7 @@ use PV\MsOffsiteBackups\Queue\PathResolver;
 use PV\MsOffsiteBackups\Queue\QueueItem;
 use PV\MsOffsiteBackups\Queue\QueueTable;
 use PV\MsOffsiteBackups\S3\S3Client;
+use PV\MsOffsiteBackups\S3\S3Credentials;
 use Throwable;
 use WP_Error;
 
@@ -86,12 +87,21 @@ final class Sender {
 			? trim( $options['module'] )
 			: null;
 
-		$client = S3Client::fromConfig();
+		$credentials = S3Credentials::fromConfig();
 
-		if ( $client instanceof WP_Error ) {
-			Logger::logWpError( $client );
+		if ( $credentials instanceof WP_Error ) {
+			Logger::logWpError( $credentials );
 
-			return $client;
+			return $credentials;
+		}
+
+		// Cover one HTTP attempt, up to 10 seconds of built-in backoff and local overhead.
+		$lease_seconds = max( $config->leaseSeconds, $credentials->requestTimeout + 15 );
+		if ( $lease_seconds > $config->leaseSeconds ) {
+			Logger::warning(
+				'Raised lease_seconds for this run to cover the S3 timeout and retry delay.',
+				[ 'lease_seconds' => $config->leaseSeconds, 'effective_lease_seconds' => $lease_seconds ]
+			);
 		}
 
 		$delete_cap             = $allow_mass_delete ? 0 : $config->deleteCapPerRun;
@@ -147,7 +157,7 @@ final class Sender {
 			}
 
 			$cursor_id = $candidate->id;
-			$lease     = QueueTable::claim( $candidate->id, $config->leaseSeconds );
+			$lease     = QueueTable::claim( $candidate->id, $lease_seconds );
 
 			if ( null === $lease ) {
 				continue;
@@ -173,11 +183,16 @@ final class Sender {
 				continue;
 			}
 
+			$client = new S3Client(
+				$credentials,
+				static fn (): bool => QueueTable::renewLease( $item->id, $lease, $lease_seconds ),
+			);
+
 			try {
 				$outcome = match ( $item->operation ) {
-					Operation::Put          => self::handlePut( $client, $item, $lease, $config->leaseSeconds ),
+					Operation::Put          => self::handlePut( $client, $item ),
 					Operation::Delete       => self::handleDelete( $client, $item, $delete_cap, $deleted_objects ),
-					Operation::DeletePrefix => self::handleDeletePrefix( $client, $item, $lease, $config->leaseSeconds, $delete_cap, $deleted_objects, $deadline ),
+					Operation::DeletePrefix => self::handleDeletePrefix( $client, $item, $delete_cap, $deleted_objects, $deadline ),
 				};
 			} catch ( Throwable $e ) {
 				$outcome = [
@@ -214,7 +229,7 @@ final class Sender {
 				break;
 			}
 
-			if ( 'lease_lost' === $outcome['status'] ) {
+			if ( 'error' === $outcome['status'] && 'lease_lost' === $outcome['error']->get_error_code() ) {
 				$deleted_objects += $outcome['deleted_objects'];
 				Logger::warning(
 					sprintf( 'Lost worker lease while processing queue item #%d (%s).', $item->id, $item->s3Key ),
@@ -232,8 +247,15 @@ final class Sender {
 				// stalled worker that lost its lease cannot emit duplicate alerts
 				// or overwrite newer metadata.
 				if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+					// Avoid replaying a confirmed delete marker after a timeout. The
+					// token check leaves a reclaimed row entirely to its new owner.
+					if ( Operation::Put !== $item->operation && QueueTable::deleteWithLease( $item->id, $lease ) ) {
+						$processed++;
+						$succeeded++;
+					}
+
 					Logger::warning(
-						sprintf( 'Skipping item_sent notification for item #%d because worker lease expired before completion.', $item->id ),
+						sprintf( 'Skipping item_sent notification for item #%d because the worker lease could not be verified at completion.', $item->id ),
 						[ 'item_id' => $item->id, 's3_key' => $item->s3Key ]
 					);
 					continue;
@@ -307,10 +329,9 @@ final class Sender {
 
 	/**
 	 * @return array{status: 'ok', result: SendResult}
-	 *       | array{status: 'lease_lost', deleted_objects: int}
 	 *       | array{status: 'error', error: WP_Error, permanent: bool, deleted_objects: int}
 	 */
-	private static function handlePut( S3Client $client, QueueItem $item, string $lease, int $lease_seconds ): array {
+	private static function handlePut( S3Client $client, QueueItem $item ): array {
 		if ( ! Multisite::siteExists( $item->blogId ) ) {
 			return [
 				'status'          => 'error',
@@ -372,17 +393,9 @@ final class Sender {
 			local_path: $resolved['path'],
 			content_type: $resolved['content_type'],
 			extra_headers: $extra_headers,
-			on_part_uploaded: static fn (): bool => QueueTable::renewLease( $item->id, $lease, $lease_seconds ),
 		);
 
 		if ( $response instanceof WP_Error ) {
-			if ( 'lease_lost' === $response->get_error_code() ) {
-				return [
-					'status'          => 'lease_lost',
-					'deleted_objects' => 0,
-				];
-			}
-
 			return [
 				'status'          => 'error',
 				'error'           => $response,
@@ -451,13 +464,10 @@ final class Sender {
 	 *       | array{status: 'error', error: WP_Error, permanent: bool, deleted_objects: int}
 	 *       | array{status: 'delete_cap', reason: string, attempted_deletes: int}
 	 *       | array{status: 'paused_time_budget', deleted_objects: int}
-	 *       | array{status: 'lease_lost', deleted_objects: int}
 	 */
 	private static function handleDeletePrefix(
 		S3Client $client,
 		QueueItem $item,
-		string $lease,
-		int $lease_seconds,
 		int $delete_cap,
 		int $deleted_so_far,
 		?float $deadline,
@@ -539,13 +549,6 @@ final class Sender {
 							sprintf( 'S3 ListObjectsV2 returned IsTruncated=true without NextContinuationToken for %s.', $item->s3Key )
 						),
 						'permanent'       => false,
-						'deleted_objects' => 0,
-					];
-				}
-
-				if ( ! QueueTable::renewLease( $item->id, $lease, $lease_seconds ) ) {
-					return [
-						'status'          => 'lease_lost',
 						'deleted_objects' => 0,
 					];
 				}
@@ -686,13 +689,6 @@ final class Sender {
 				];
 			}
 
-			if ( ! QueueTable::renewLease( $item->id, $lease, $lease_seconds ) ) {
-				return [
-					'status'          => 'lease_lost',
-					'deleted_objects' => $deleted_count,
-				];
-			}
-
 			$token = $page['next_continuation_token'];
 		}
 
@@ -729,6 +725,12 @@ final class Sender {
 					'exception' => $e->getMessage(),
 				]
 			);
+		}
+
+		// A module listener may block long enough for another worker to claim the row.
+		if ( ! QueueTable::holdsLease( $item->id, $item->leaseToken ) ) {
+			Logger::warning( 'Skipping global item_sent after lease loss in a module listener.', [ 'item_id' => $item->id ] );
+			return;
 		}
 
 		try {

@@ -6,14 +6,17 @@ All notable changes to this project will be documented in this file.
 
 ### Added
 
-- Successful PUTs now include a nullable S3 version ID, byte count and lowercase SHA-256 in both existing `item_sent` actions. Single and multipart uploads measure the bytes sent, including retries on non-seekable streams. Deletes keep their existing behavior and return null for all three fields.
+- Successful PUTs now include a nullable S3 version ID, byte count and lowercase SHA-256 in both existing `item_sent` actions. Single and multipart uploads measure the bytes sent, including retries on non-seekable streams. Deletes still omit version IDs and return null for all three receipt fields.
 - The read-only `resolve_s3_key` filter uses enqueue validation, environment prefix and module/owner customization.
 - The read-only `get_site_status` filter and `status --site=<blog-id> --format=json` report all module and operation groups, stale leases and oldest pending time. Invalid scopes and unavailable queues return errors. Global status is unchanged.
 
 ### Fixed
 
-- Expired leases cannot be renewed or used to publish confirmations. Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
-- Enqueue and lookup reject URLs and control characters that trimming could previously hide.
+- The sender renews the lease before each S3 attempt, including retries. A short lease is extended for the run to cover the filtered request timeout plus 15 seconds. Expired workers cannot renew, send more work or publish confirmations. A worker may still abort its own unfinished multipart upload.
+- A fully confirmed delete that finishes after expiry can retire its original queue row only if the lease token still matches. This avoids repeating the delete solely because the lease expired. An incomplete job stays recoverable.
+- Scoped CLI status skips schema repair and cron scheduling even when the site selector comes from WP-CLI configuration.
+- Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
+- Enqueue and lookup normalize leading slashes and spaces consistently and reject URLs and control characters that trimming could previously hide. The public single-item queue filter now applies custom key generation once.
 
 ### Upgrade
 

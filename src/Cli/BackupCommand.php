@@ -29,9 +29,15 @@ final class BackupCommand {
 	public static function isSiteStatusRequest(): bool {
 		$runner = WP_CLI::get_runner();
 
-		return $runner instanceof WP_CLI\Runner
-			&& [ 'pv-ms-offsite-backups', 'status' ] === $runner->arguments
-			&& array_key_exists( 'site', $runner->assoc_args );
+		if ( ! $runner instanceof WP_CLI\Runner || [ 'pv-ms-offsite-backups', 'status' ] !== $runner->arguments ) {
+			return false;
+		}
+
+		// WP-CLI merges per-command YAML defaults into the arguments after init.
+		$defaults = $runner->extra_config['pv-ms-offsite-backups status'] ?? [];
+
+		return array_key_exists( 'site', $runner->assoc_args )
+			|| ( is_array( $defaults ) && array_key_exists( 'site', $defaults ) );
 	}
 
 	/**

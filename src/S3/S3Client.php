@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace PV\MsOffsiteBackups\S3;
 
+use Closure;
 use RuntimeException;
 use SimpleXMLElement;
 use SplFileObject;
@@ -42,8 +43,10 @@ final readonly class S3Client {
 		'x-amz-server-side-encryption-customer-key-md5',
 	];
 
+	/** @param (Closure(): bool)|null $beforeAttempt Renew the queue lease immediately before each HTTP attempt. */
 	public function __construct(
 		public S3Credentials $credentials,
+		private ?Closure $beforeAttempt = null,
 	) {
 	}
 
@@ -326,7 +329,11 @@ final readonly class S3Client {
 
 		for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
 			$request = $request_factory();
-			$result  = $this->executeOnce( $request, $attempt );
+			if ( $this->beforeAttempt instanceof Closure && ! ( $this->beforeAttempt )() ) {
+				return new WP_Error( 'lease_lost', 'Stopped S3 request because the worker lease was lost.' );
+			}
+
+			$result = $this->executeOnce( $request, $attempt );
 
 			if ( $result instanceof S3Response && $result->isSuccess() ) {
 				if ( ! $inspect_200_xml_error ) {
@@ -641,7 +648,9 @@ final readonly class S3Client {
 	}
 
 	private function abortMultipartUpload( string $key, string $upload_id ): void {
-		$this->sendSigned(
+		// Only this worker's unfinished upload ID may be aborted after lease loss.
+		$cleanup = new self( $this->credentials );
+		$cleanup->sendSigned(
 			fn (): S3Request => SigV4Signer::sign(
 				credentials: $this->credentials,
 				method: 'DELETE',

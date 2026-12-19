@@ -16,6 +16,14 @@ use WP_Error;
  * filters/actions rather than coupling directly to internal classes.
  *
  * @phpstan-import-type SiteStatus from QueueTable
+ * @phpstan-type PreparedItem array{
+ *     blog_id: int,
+ *     operation: Operation,
+ *     module: string,
+ *     object_ref: string,
+ *     relative_path: string,
+ *     s3_key: string,
+ * }
  */
 final class QueueApi {
 
@@ -31,8 +39,11 @@ final class QueueApi {
 		string|int $object_ref = '',
 		Operation|string $operation = Operation::Put,
 	): int|WP_Error {
-		$prepared = self::prepareItem( $blog_id, $relative_path, $module, $object_ref, $operation );
+		return self::enqueuePrepared( self::prepareItem( $blog_id, $relative_path, $module, $object_ref, $operation ) );
+	}
 
+	/** @param PreparedItem|WP_Error $prepared */
+	private static function enqueuePrepared( array|WP_Error $prepared ): int|WP_Error {
 		if ( $prepared instanceof WP_Error ) {
 			return $prepared;
 		}
@@ -144,19 +155,7 @@ final class QueueApi {
 			return new WP_Error( 'invalid_item', 'Queue item payload must be an array.' );
 		}
 
-		$prepared = self::prepareItemFromArray( $payload );
-
-		if ( $prepared instanceof WP_Error ) {
-			return $prepared;
-		}
-
-		return self::enqueueItem(
-			blog_id: $prepared['blog_id'],
-			relative_path: $prepared['relative_path'],
-			module: $prepared['module'],
-			object_ref: $prepared['object_ref'],
-			operation: $prepared['operation']
-		);
+		return self::enqueuePrepared( self::prepareItemFromArray( $payload ) );
 	}
 
 	/**
@@ -286,14 +285,7 @@ final class QueueApi {
 	 *
 	 * @param array<mixed> $entry
 	 *
-	 * @return array{
-	 *     blog_id: int,
-	 *     operation: Operation,
-	 *     module: string,
-	 *     object_ref: string,
-	 *     relative_path: string,
-	 *     s3_key: string,
-	 * }|WP_Error
+	 * @return PreparedItem|WP_Error
 	 */
 	private static function prepareItemFromArray( array $entry ): array|WP_Error {
 		$blog_id       = isset( $entry['blog_id'] ) && is_numeric( $entry['blog_id'] ) ? (int) $entry['blog_id'] : get_current_blog_id();
@@ -310,14 +302,7 @@ final class QueueApi {
 	}
 
 	/**
-	 * @return array{
-	 *     blog_id: int,
-	 *     operation: Operation,
-	 *     module: string,
-	 *     object_ref: string,
-	 *     relative_path: string,
-	 *     s3_key: string,
-	 * }|WP_Error
+	 * @return PreparedItem|WP_Error
 	 */
 	private static function prepareItem(
 		int $blog_id,
