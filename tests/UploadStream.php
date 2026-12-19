@@ -13,6 +13,8 @@ final class UploadStream {
 
 	public static ?int $size = null;
 
+	public static bool $slowFirstRead = false;
+
 	private int $offset = 0;
 
 	public function stream_open(): bool {
@@ -20,6 +22,10 @@ final class UploadStream {
 	}
 
 	public function stream_read( int $count ): string {
+		if ( self::$slowFirstRead && 0 === $this->offset ) {
+			sleep( 1 );
+		}
+
 		$data = substr( self::$bytes, $this->offset, min( 3, $count ) );
 		$this->offset += strlen( $data );
 

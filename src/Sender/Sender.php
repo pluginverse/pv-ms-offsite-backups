@@ -243,10 +243,7 @@ final class Sender {
 				$send_result          = $outcome['result'];
 				$deleted_objects     += $send_result->objectsDeleted;
 
-				// Verify lease ownership before publishing confirmations so a
-				// stalled worker that lost its lease cannot emit duplicate alerts
-				// or overwrite newer metadata.
-				if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+				if ( ! self::notifyItemSent( $item, $send_result, $lease ) ) {
 					// Avoid replaying a confirmed delete marker after a timeout. The
 					// token check leaves a reclaimed row entirely to its new owner.
 					if ( Operation::Put !== $item->operation && QueueTable::deleteWithLease( $item->id, $lease ) ) {
@@ -255,13 +252,11 @@ final class Sender {
 					}
 
 					Logger::warning(
-						sprintf( 'Skipping item_sent notification for item #%d because the worker lease could not be verified at completion.', $item->id ),
+						sprintf( 'Stopped item_sent notifications for item #%d because the worker lease could not be verified.', $item->id ),
 						[ 'item_id' => $item->id, 's3_key' => $item->s3Key ]
 					);
 					continue;
 				}
-
-				self::notifyItemSent( $item, $send_result );
 
 				if ( ! QueueTable::deleteWithLease( $item->id, $lease ) ) {
 					Logger::warning(
@@ -707,9 +702,14 @@ final class Sender {
 	/**
 	 * Fires module-specific confirmation and global notification independently
 	 * so an exception in a global observer cannot prevent the owning module from
-	 * recording confirmation state.
+	 * recording confirmation state. Return false on lease loss so an interrupted
+	 * PUT remains available for a new worker to confirm.
 	 */
-	private static function notifyItemSent( QueueItem $item, SendResult $result ): void {
+	private static function notifyItemSent( QueueItem $item, SendResult $result, string $lease ): bool {
+		if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+			return false;
+		}
+
 		$module_hook = 'pv/ms-offsite-backups/item_sent/' . $item->module;
 
 		try {
@@ -728,9 +728,8 @@ final class Sender {
 		}
 
 		// A module listener may block long enough for another worker to claim the row.
-		if ( ! QueueTable::holdsLease( $item->id, $item->leaseToken ) ) {
-			Logger::warning( 'Skipping global item_sent after lease loss in a module listener.', [ 'item_id' => $item->id ] );
-			return;
+		if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+			return false;
 		}
 
 		try {
@@ -747,6 +746,8 @@ final class Sender {
 				]
 			);
 		}
+
+		return true;
 	}
 
 	private static function retryItem( QueueItem $item, string $lease, WP_Error $error ): void {

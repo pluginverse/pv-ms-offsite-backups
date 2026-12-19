@@ -143,6 +143,35 @@ final class S3ClientTest extends WP_UnitTestCase {
 		self::assertSame( hash( 'sha256', UploadStream::$bytes ), $result->sha256 );
 	}
 
+	public function test_steady_progress_renews_the_lease_before_the_first_http_attempt(): void {
+		UploadStream::$bytes         = 'abcdefghi';
+		UploadStream::$size          = null;
+		UploadStream::$slowFirstRead = true;
+		$renewals = 0;
+		$client = new S3Client( $this->credentials(), static function () use ( &$renewals ): bool {
+			$renewals++;
+			return true;
+		} );
+		$before_put = 0;
+		add_filter( 'pv/ms-offsite-backups/s3_pre_http_request', static function () use ( &$renewals, &$before_put ): S3Response {
+			$before_put = $renewals;
+			return new S3Response( 200, [], '' );
+		} );
+
+		stream_wrapper_register( 'pvstream', UploadStream::class );
+		try {
+			$result = $client->putFile( 'slow', 'pvstream://slow' );
+		} finally {
+			stream_wrapper_unregister( 'pvstream' );
+			UploadStream::$slowFirstRead = false;
+		}
+
+		self::assertInstanceOf( S3Response::class, $result );
+		// At least one renewal during the probe and one immediately before PUT.
+		self::assertGreaterThanOrEqual( 2, $before_put );
+		self::assertSame( hash( 'sha256', UploadStream::$bytes ), $result->sha256 );
+	}
+
 	public function test_incorrect_stream_lengths_never_put_or_complete(): void {
 		$client = new S3Client( $this->credentials( multipartThreshold: 5, multipartChunkSize: 5 ) );
 		add_filter(

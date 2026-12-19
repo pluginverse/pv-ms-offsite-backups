@@ -41,7 +41,7 @@ The proposed first release with these APIs is **0.2.0**. Once tagged, consumers 
 
 1. Prepare the consumer's receipt store and listener. During a rolling upgrade, treat absent filters, missing fields and old confirmations as unknown.
 2. After the tag exists, run `composer require 'pluginverse/pv-ms-offsite-backups:^0.2.0'` in the consuming project. Review the lockfile and load the new code on every writer and worker. Restart long-running PHP processes.
-3. Keep the current queue, cron, credentials and permissions. No schema migration or reactivation is needed. Check custom paths for URLs, control characters or leading spaces mixed with slashes. Keep key filters deterministic. The default lease covers the standard request timeout and backoff. For custom retry delays or slow local reads, allow enough time between renewals.
+3. Keep the current queue, cron, credentials and permissions. No schema migration or reactivation is needed. Check custom paths for URLs, control characters or leading spaces mixed with slashes. Keep key filters deterministic. The default lease covers the standard request timeout and backoff. For custom retry delays or blocking stream wrappers, allow enough time for a single blocking call between renewals.
 4. Check `wp pv-ms-offsite-backups status --site=12 --format=json` with a known site ID. Confirm the next normal upload reaches the listener. Existing `backup_sent_at` values remain intact. Never infer a version or automatically requeue historical files to fill gaps.
 
 ## Configuration
@@ -92,7 +92,7 @@ Configure queue behavior, budgets, cron cadence, and logging. Defaults enter at 
 | `time_budget_seconds` | float | `45.0` | Maximum wall-clock seconds per cron run (`0.0` = unlimited) |
 | `max_attempts` | int | `5` | Failed runs before an item moves to `failed` and stops retrying |
 | `delete_cap_per_run` | int | `500` | Maximum deletes allowed in one run before parking deletes and alerting (`0` = disabled) |
-| `lease_seconds` | int | `300` | Seconds per lease. The sender renews before each S3 attempt, including retries. It raises shorter leases to the filtered request timeout plus 15 seconds for the run and logs a warning. |
+| `lease_seconds` | int | `300` | Seconds per lease. The sender renews before each S3 attempt, including retries, and during long source reads as bytes arrive. It raises shorter leases to the filtered request timeout plus 15 seconds for the run and logs a warning. |
 | `circuit_breaker_threshold` | int | `5` | Consecutive retryable failures in one run before aborting early (`0` = disabled); systemic auth/bucket errors trip immediately |
 | `cron_enabled` | bool | `true` | Automatically schedule (or unschedule when `false`) the primary-site recurring cron event |
 | `cron_schedule` | string | `'hourly'` | WP-Cron recurrence for `pv/ms-offsite-backups/process_queue` |
@@ -248,6 +248,8 @@ Fires when a new item is inserted (or a failed item is reset to queued) via `que
 #### `pv/ms-offsite-backups/item_sent/{module}` and `pv/ms-offsite-backups/item_sent`
 
 Fire independently immediately after S3 confirms an operation (verified against the active worker lease) and before the item is removed from the queue: `( QueueItem $item, SendResult $result )`. The module action runs first. The sender checks the lease again before the global action. An exception in a global observer never blocks module confirmation.
+
+If the lease expires before either action, the sender skips the remaining notifications. A PUT stays available for retry, so a module listener can see another confirmation. A fully confirmed delete or prefix delete can still count as successful and retire under the original token without firing either action. This avoids writing another delete marker. A replacement worker's row is never retired by the old token.
 
 Successful PUTs add three nullable fields to `SendResult`. Existing constructor arguments, `etag`, `completedAt` and delete counts remain available. The new fields default to `null` for legacy constructor calls and both delete operations.
 

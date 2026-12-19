@@ -753,21 +753,41 @@ final class SenderTest extends WP_UnitTestCase {
 		self::assertSame( 1, $this->s3RequestCount() );
 	}
 
-	public function test_lease_takeover_in_module_listener_suppresses_global_notification(): void {
+	/** @return array<string, array{bool}> */
+	public static function listenerLeaseLoss(): array {
+		return [ 'expired' => [ false ], 'reclaimed' => [ true ] ];
+	}
+
+	/** @dataProvider listenerLeaseLoss */
+	public function test_lease_loss_in_module_listener_keeps_put_recoverable( bool $reclaimed ): void {
 		$site = get_current_blog_id();
 		$this->writeSiteUpload( $site, 'listener.bin', 'ok' );
 		$id = QueueApi::enqueueItem( $site, 'listener.bin', 'custom_module' );
 		self::assertIsInt( $id );
 		$global_calls = did_action( 'pv/ms-offsite-backups/item_sent' );
 		add_filter( 'pv/ms-offsite-backups/s3_pre_http_request', static fn (): S3Response => new S3Response( 200, [], '' ) );
-		add_action( 'pv/ms-offsite-backups/item_sent/custom_module', static function ( QueueItem $item ): void {
+		$listener = static function ( QueueItem $item ) use ( $reclaimed ): void {
 			Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -5 ) ], [ 'id' => $item->id ] );
-			QueueTable::claim( $item->id, 300 );
-		} );
+			if ( $reclaimed ) {
+				QueueTable::claim( $item->id, 300 );
+			}
+		};
+		add_action( 'pv/ms-offsite-backups/item_sent/custom_module', $listener );
 
-		Sender::processQueue();
+		$run = Sender::processQueue();
+		remove_action( 'pv/ms-offsite-backups/item_sent/custom_module', $listener );
+		self::assertInstanceOf( RunResult::class, $run );
 		self::assertSame( $global_calls, did_action( 'pv/ms-offsite-backups/item_sent' ) );
-		self::assertSame( 2, QueueTable::get( $id )?->attempts );
+		self::assertSame( 0, $run->succeeded );
+		self::assertSame( $reclaimed ? 2 : 1, QueueTable::get( $id )?->attempts );
+
+		if ( ! $reclaimed ) {
+			$retry = Sender::processQueue();
+			self::assertInstanceOf( RunResult::class, $retry );
+			self::assertSame( 1, $retry->succeeded );
+			self::assertSame( $global_calls + 1, did_action( 'pv/ms-offsite-backups/item_sent' ) );
+			self::assertNull( QueueTable::get( $id ) );
+		}
 	}
 
 	public function test_global_item_sent_exception_does_not_suppress_module_confirmation(): void {

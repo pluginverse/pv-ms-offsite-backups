@@ -140,6 +140,8 @@ final class QueueApiAndTableTest extends WP_UnitTestCase {
 		$token = QueueTable::claim( $id, 300 );
 		self::assertIsString( $token );
 		self::assertTrue( QueueTable::holdsLease( $id, $token ) );
+		// Same-second renewals can report zero changed rows for a valid token.
+		self::assertTrue( QueueTable::renewLease( $id, $token, 300 ) );
 		self::assertTrue( QueueTable::renewLease( $id, $token, 300 ) );
 		Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -10 ) ], [ 'id' => $id ] );
 		self::assertFalse( QueueTable::holdsLease( $id, $token ) );

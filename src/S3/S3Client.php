@@ -43,10 +43,10 @@ final readonly class S3Client {
 		'x-amz-server-side-encryption-customer-key-md5',
 	];
 
-	/** @param (Closure(): bool)|null $beforeAttempt Renew the queue lease immediately before each HTTP attempt. */
+	/** @param (Closure(): bool)|null $renewLease Guard each HTTP attempt and keep slow source reads alive. */
 	public function __construct(
 		public S3Credentials $credentials,
-		private ?Closure $beforeAttempt = null,
+		private ?Closure $renewLease = null,
 	) {
 	}
 
@@ -329,7 +329,7 @@ final readonly class S3Client {
 
 		for ( $attempt = 1; $attempt <= $max_attempts; $attempt++ ) {
 			$request = $request_factory();
-			if ( $this->beforeAttempt instanceof Closure && ! ( $this->beforeAttempt )() ) {
+			if ( $this->renewLease instanceof Closure && ! ( $this->renewLease )() ) {
 				return new WP_Error( 'lease_lost', 'Stopped S3 request because the worker lease was lost.' );
 			}
 
@@ -788,8 +788,9 @@ final readonly class S3Client {
 	 * partial files are never uploaded as complete.
 	 */
 	private function readExactBytes( SplFileObject $file, int $bytes ): string|WP_Error {
-		$buffer      = '';
-		$empty_reads = 0;
+		$buffer         = '';
+		$empty_reads    = 0;
+		$last_heartbeat = time();
 
 		while ( strlen( $buffer ) < $bytes && ! $file->eof() ) {
 			$chunk = $file->fread( max( 1, min( 65536, $bytes - strlen( $buffer ) ) ) );
@@ -811,6 +812,15 @@ final readonly class S3Client {
 
 			$empty_reads = 0;
 			$buffer     .= $chunk;
+
+			// A stream can make steady progress for longer than one lease per
+			// chunk. Renew on progress at most once per second, not per short read.
+			if ( $this->renewLease instanceof Closure && time() !== $last_heartbeat ) {
+				if ( ! ( $this->renewLease )() ) {
+					return new WP_Error( 'lease_lost', 'Stopped reading the source because the worker lease was lost.' );
+				}
+				$last_heartbeat = time();
+			}
 		}
 
 		return $buffer;
