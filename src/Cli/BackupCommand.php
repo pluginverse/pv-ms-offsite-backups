@@ -8,6 +8,7 @@ use PV\MsOffsiteBackups\Config;
 use PV\MsOffsiteBackups\Modules\NativeMedia;
 use PV\MsOffsiteBackups\Multisite;
 use PV\MsOffsiteBackups\Queue\Operation;
+use PV\MsOffsiteBackups\Queue\QueueApi;
 use PV\MsOffsiteBackups\Queue\QueueItem;
 use PV\MsOffsiteBackups\Queue\QueueStatus;
 use PV\MsOffsiteBackups\Queue\QueueTable;
@@ -24,10 +25,22 @@ use function WP_CLI\Utils\get_flag_value;
  */
 final class BackupCommand {
 
+	/** Detect the read-only invocation before WordPress runs init. */
+	public static function isSiteStatusRequest(): bool {
+		$runner = WP_CLI::get_runner();
+
+		return $runner instanceof WP_CLI\Runner
+			&& [ 'pv-ms-offsite-backups', 'status' ] === $runner->arguments
+			&& array_key_exists( 'site', $runner->assoc_args );
+	}
+
 	/**
 	 * Displays network queue depth, oldest item age, failed count, and cron state.
 	 *
 	 * ## OPTIONS
+	 *
+	 * [--site[=<blog-id>]]
+	 * : Inspect one exact blog ID across all networks, including removed sites.
 	 *
 	 * [--by-module]
 	 * : Show a per-module breakdown instead of the overall summary.
@@ -48,6 +61,7 @@ final class BackupCommand {
 	 *     wp pv-ms-offsite-backups status
 	 *     wp pv-ms-offsite-backups status --by-module
 	 *     wp pv-ms-offsite-backups status --format=json
+	 *     wp pv-ms-offsite-backups status --site=12 --format=json
 	 *
 	 * @param list<string>               $args
 	 * @param array<string, bool|string> $assoc_args
@@ -55,8 +69,14 @@ final class BackupCommand {
 	public function status( array $args, array $assoc_args ): void {
 		unset( $args );
 
-		$stats  = QueueTable::stats();
 		$format = $this->stringFlag( $assoc_args, 'format', 'table' );
+		if ( array_key_exists( 'site', $assoc_args ) ) {
+			$this->siteStatus( $assoc_args['site'], $format );
+
+			return;
+		}
+
+		$stats = QueueTable::stats();
 
 		if ( (bool) get_flag_value( $assoc_args, 'by-module', false ) ) {
 			$rows = [];
@@ -104,6 +124,42 @@ final class BackupCommand {
 		];
 
 		format_items( $format, $rows, [ 'metric', 'value' ] );
+	}
+
+	/**
+	 * Scoped reads never fall back to global status or substitute zeroes for errors.
+	 */
+	private function siteStatus( mixed $site, string $format ): void {
+		$stats = QueueApi::filterGetSiteStatus( null, $site );
+		if ( $stats instanceof WP_Error ) {
+			if ( 'json' !== $format ) {
+				WP_CLI::error( $stats->get_error_message() );
+			}
+
+			WP_CLI::line( (string) wp_json_encode( [
+				'available' => false,
+				'blog_id'   => $stats->get_error_data(),
+				'error'     => [
+					'code'    => $stats->get_error_code(),
+					'message' => $stats->get_error_message(),
+				],
+			] ) );
+			WP_CLI::halt( 1 );
+		}
+
+		if ( 'json' === $format ) {
+			WP_CLI::line( (string) wp_json_encode( $stats, JSON_PRETTY_PRINT | JSON_UNESCAPED_SLASHES ) );
+
+			return;
+		}
+
+		if ( [] === $stats['groups'] && 'table' === $format ) {
+			WP_CLI::log( 'The site backup queue is empty.' );
+
+			return;
+		}
+
+		format_items( $format, $stats['groups'], [ 'module', 'operation', 'queued', 'processing', 'stale_leases', 'failed', 'total', 'oldest_pending_gmt' ] );
 	}
 
 	/**

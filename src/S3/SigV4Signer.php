@@ -19,6 +19,7 @@ final class SigV4Signer {
 	 *
 	 * @param array<string, string> $query
 	 * @param array<string, string> $headers
+	 * @param ?string $payload_hash Precomputed SHA-256 of the immutable body for retries.
 	 */
 	public static function sign(
 		S3Credentials $credentials,
@@ -28,6 +29,7 @@ final class SigV4Signer {
 		array $headers = [],
 		string $body = '',
 		?int $timestamp = null,
+		?string $payload_hash = null,
 	): S3Request {
 		$method     = strtoupper( $method );
 		$ts         = $timestamp ?? time();
@@ -37,7 +39,9 @@ final class SigV4Signer {
 		$endpoint      = self::resolveEndpoint( $credentials, $key );
 		$canonical_uri = $endpoint['path'];
 		$query_string  = self::canonicalQueryString( $query );
-		$payload_hash  = hash( 'sha256', $body );
+		if ( null === $payload_hash || 1 !== preg_match( '/^[a-f0-9]{64}$/D', $payload_hash ) ) {
+			$payload_hash = hash( 'sha256', $body );
+		}
 
 		// Normalize caller headers, stripping CR/LF to prevent header injection,
 		// and attach mandatory SigV4 headers.

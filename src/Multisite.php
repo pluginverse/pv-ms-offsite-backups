@@ -86,6 +86,32 @@ final class Multisite {
 	}
 
 	/**
+	 * On a cold network, WP_Network otherwise persists its main_site discovery
+	 * as a side effect of get_main_site_id(). Supply that same lookup in memory.
+	 */
+	public static function readMainSiteDefault( mixed $default, string $option, int $network_id ): mixed {
+		unset( $option );
+		if ( false !== $default || ! doing_filter( 'pv/ms-offsite-backups/resolve_s3_key' ) ) {
+			return $default;
+		}
+
+		$network = get_network( $network_id );
+		if ( null === $network ) {
+			return 0;
+		}
+
+		$ids = get_sites( [
+			'fields'     => 'ids',
+			'number'     => 1,
+			'domain'     => $network->domain,
+			'path'       => $network->path,
+			'network_id' => $network_id,
+		] );
+
+		return $ids[0] ?? 0;
+	}
+
+	/**
 	 * Confirms whether a site currently exists in WordPress.
 	 *
 	 * Checks both WordPress's site lookup and `$wpdb->blogs` directly. Fails

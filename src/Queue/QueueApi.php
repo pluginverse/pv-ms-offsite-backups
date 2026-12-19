@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace PV\MsOffsiteBackups\Queue;
 
 use PV\MsOffsiteBackups\Logger;
+use PV\MsOffsiteBackups\Modules\NativeMedia;
 use WP_Error;
 
 /**
@@ -13,6 +14,8 @@ use WP_Error;
  *
  * Modules and downstream code call these through `pv/ms-offsite-backups/*`
  * filters/actions rather than coupling directly to internal classes.
+ *
+ * @phpstan-import-type SiteStatus from QueueTable
  */
 final class QueueApi {
 
@@ -196,6 +199,54 @@ final class QueueApi {
 			module: is_string( $module ) && '' !== trim( $module ) ? $module : 'site_cleanup',
 			object_ref: is_string( $object_ref ) || is_int( $object_ref ) ? $object_ref : ''
 		);
+	}
+
+	/**
+	 * Computes the same key as a PUT without looking up the file or enqueueing it.
+	 */
+	public static function filterResolveS3Key(
+		mixed $result,
+		mixed $blog_id = null,
+		mixed $relative_path = null,
+		mixed $module = NativeMedia::MODULE,
+		mixed $object_ref = '',
+	): string|WP_Error {
+		unset( $result );
+		$id = self::parseBlogId( $blog_id );
+		if ( $id instanceof WP_Error ) {
+			return $id;
+		}
+		if ( ! is_string( $relative_path ) || ! is_string( $module ) || ( ! is_string( $object_ref ) && ! is_int( $object_ref ) ) ) {
+			return new WP_Error( 'invalid_item', 'Expected a path, module name and string or integer object reference.' );
+		}
+
+		$item = self::prepareItem( $id, $relative_path, $module, $object_ref, Operation::Put );
+
+		// Do not echo raw paths or invalid custom keys back to the caller.
+		return $item instanceof WP_Error
+			? new WP_Error( $item->get_error_code(), $item->get_error_message() )
+			: $item['s3_key'];
+	}
+
+	/**
+	 * @return SiteStatus|WP_Error
+	 */
+	public static function filterGetSiteStatus( mixed $result, mixed $blog_id = null ): array|WP_Error {
+		unset( $result );
+		$id = self::parseBlogId( $blog_id );
+
+		return $id instanceof WP_Error ? $id : QueueTable::siteStats( $id );
+	}
+
+	/** Reject missing, lossy and overflowing scopes instead of falling back to another site. */
+	private static function parseBlogId( mixed $value ): int|WP_Error {
+		if ( is_string( $value ) && (string) (int) $value === $value ) {
+			$value = (int) $value;
+		}
+
+		return is_int( $value ) && $value > 0
+			? $value
+			: new WP_Error( 'invalid_blog_id', 'Site ID must be a positive integer.' );
 	}
 
 	/**

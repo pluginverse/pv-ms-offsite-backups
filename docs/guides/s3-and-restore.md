@@ -77,6 +77,14 @@ WordPress only needs write, multipart-abort, list, and plain delete (delete mark
 
 Because `s3:DeleteObjectVersion` is withheld, even compromised WordPress credentials cannot destroy noncurrent versions inside the 90-day retention window, and the plugin's 500-delete safety cap parks mass deletions while keeping ongoing `put` backups running.
 
+## What a PUT receipt proves
+
+WordPress uses the same requests and writer permissions as before. The sender reads the case-insensitive `x-amz-version-id` only from a successful PutObject or final CompleteMultipartUpload response. A missing, empty or literal `null` value leaves `version_id` null. No HEAD, GET, version listing or extra permission is needed to produce receipts. The key and queue read filters use no S3 operations.
+
+The sender counts and hashes the actual bytes in order without reopening or rewinding the file. Each successful part contributes once, even after inline retries. A known source length must match exactly. For unknown sizes, EOF defines the length. The multipart probe and chunks use bounded memory. A multipart ETag is opaque and cannot replace SHA-256. HTTP 200 with an S3 XML error can retry within the existing retry budget. A final error, invalid completion, aborted upload or lost lease emits no PUT confirmation.
+
+Use a separate recovery worker to verify the recorded destination, key and exact version against the byte count and SHA-256. A version can disappear after confirmation. Missing evidence or an unversioned response cannot establish exact-version recovery. Leave database export, packaging, restore rehearsals, policy, billing, retention and deletion approval outside the writer. See [consumer persistence and reconciliation](writing-a-module.md#persisting-put-receipts).
+
 ## Restoring an active site to WordPress VIP
 
 Keys mirror the VIP File System layout (`wp-content/uploads/sites/<blog_id>/...` for subsites, `wp-content/uploads/...` for the primary root site).

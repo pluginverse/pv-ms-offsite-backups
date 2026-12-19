@@ -1,0 +1,17 @@
+# Proposed one-site prefix cleanup
+
+**Design only for a later release.** No command, approval store, execution path or new permission ships with receipts. The normal queue and its global 500-key safeguard remain intact. This proposal never invokes `--allow-mass-delete`, changes the cap or drains unrelated work.
+
+## Review and authorization
+
+1. Select exactly one existing `delete_prefix` row by ID and positive blog ID. Reject single-site installs, the primary root, a live site on any network (including archived or flagged sites), an inconclusive lookup and any prefix other than the validated canonical path with its trailing slash. Site 12 cannot cover site 123. Reject an unversioned or suspended destination.
+2. Have a separate authorized service inventory **all** pages under the exact environment, bucket and prefix. Record byte-exact keys and their current versions, sizes and ETags in deterministic order. Reject out-of-prefix or duplicate keys, missing versions, incomplete pages and unstable listings. Present the manifest, count and digest to a reviewer. Dry runs have no deletion authority.
+3. Require explicit external approval bound to that destination, blog ID, exact prefix, queue row ID, immutable manifest digest, count, approver and expiry. Verify it for every batch and resume. No wildcard, module-wide or transferable approvals. A different row for the same site requires its own review.
+
+## Batches and resumption
+
+- Store the approval reference, manifest, job state, lease, batch intents, per-key outcomes and checkpoints durably. Exclusively reserve that row and prefix against ordinary workers and concurrent cleanup. Fence site recreation and all writers to that prefix for the check and mutation interval. If the deployment cannot prevent a same-key overwrite or site recreation between checks and deletion, stop. A listing alone cannot close that race.
+- Before **every** batch, including retries, verify the lease, approval, versioning and prefix again. Recheck absence against the authoritative blogs table across all networks, failing closed on any error. Compare a fresh complete inventory with the reviewed inventory minus confirmed progress. Require matching versions for remaining keys and the expected markers for completed keys. Stop on additions, replacements, unexpected removals or reappearing keys. Require a fresh review for any drift.
+- Select only remaining manifest entries, up to the unused portion of the global 500-key budget per run. Respect lower configured limits and wall-clock budget. Never raise or reset the budget within a run. A 1,200-key approval needs at least three runs. No other queue item can consume this approval.
+- Persist the exact intended batch before sending plain deletes **without version IDs** to create delete markers only. Never remove an object version or delete marker. Record confirmed outcomes per key, including partial failures. Charge uncertain attempts against the budget. On restart, reconcile in-flight outcomes against independent version and marker evidence before retrying. If ownership of a marker or the outcome is uncertain, pause for review instead of assuming success or replaying the batch.
+- Finish only after a final absence check and full inventory verification. Record the audit trail, consume the single-use approval and acknowledge only the reserved row under its lease. On expiry, lease loss, cancellation or ambiguity, stop with progress preserved and keep the row parked. Never fall back to unrestricted processing.

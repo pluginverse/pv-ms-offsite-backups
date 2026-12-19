@@ -35,6 +35,15 @@ Network-activate the plugin on Multisite, activate it normally on single-site Wo
 
 Uninstalling the plugin drops the network queue table, deletes the schema version site option, and clears the main-site cron event. Per-attachment `backup_sent_at` post meta is left in place on sites so backup history is not destroyed on accidental uninstall.
 
+### Upgrading for PUT receipts
+
+The proposed first release with these APIs is **0.2.0**. Once tagged, consumers that require receipts should change `^0.1` to **`^0.2.0`**. Composer's `^0.1` range stops before 0.2.0.
+
+1. Prepare the consumer's receipt store and listener. During a rolling upgrade, treat absent filters, missing fields and old confirmations as unknown.
+2. After the tag exists, run `composer require 'pluginverse/pv-ms-offsite-backups:^0.2.0'` in the consuming project. Review the lockfile and load the new code on every writer and worker. Restart long-running PHP processes.
+3. Keep the current queue, cron, credentials and permissions. No schema migration or reactivation is needed. Check any custom paths for URLs or control characters. Set the existing lease duration long enough for one request including retries.
+4. Check `wp pv-ms-offsite-backups status --site=12 --format=json` with a known site ID. Confirm the next normal upload reaches the listener. Existing `backup_sent_at` values remain intact. Never infer a version or automatically requeue historical files to fill gaps.
+
 ## Configuration
 
 All configuration is supplied in code via filters (for example in an mu-plugin). Nothing is written to `wp_options`.
@@ -185,6 +194,27 @@ Returns a `QueueStats` snapshot (`queued`, `processing`, `staleLeases`, `failed`
 $stats = apply_filters( 'pv/ms-offsite-backups/get_status', null );
 ```
 
+#### `pv/ms-offsite-backups/resolve_s3_key`
+
+Resolve the key that a PUT would enqueue today. Returns a string or `WP_Error`. Pass the same module and object reference used at enqueue if the `s3_key` filter uses them. Defaults are `native_media` and an empty reference. Supply the attachment ID for native uploads.
+
+```php
+$key = apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, 12, '2026/12/photo.jpg', 'native_media', 42 );
+// Default key is wp-content/uploads/sites/12/2026/12/photo.jpg.
+```
+
+The path is relative to that site's uploads directory. Leading and repeated slashes normalize as on enqueue. Dot segments, backslashes, control characters, URLs and invalid final keys fail validation. Only the main site's root on the primary network omits `sites/<blog_id>/`. The configured prefix and `s3_key` filter still apply. Keep custom filters deterministic and side-effect free. Use the supplied ID, since lookup does not switch blogs.
+
+This read does not enqueue, open the file, fetch S3 credentials, contact S3 or check existence. Use the key stored in a receipt for historical uploads if mapping rules have changed.
+
+#### `pv/ms-offsite-backups/get_site_status`
+
+```php
+$health = apply_filters( 'pv/ms-offsite-backups/get_site_status', null, 12 );
+```
+
+Returns the [site status](#site-status-json) array or a `WP_Error` with the documented error code. Both read filters require a positive integer blog ID or its exact decimal string without padding. A `null` return when using these examples means the hook is unavailable. Treat that as unknown.
+
 #### `pv/ms-offsite-backups/requeue_failed`
 
 Resets exhausted (`failed`) items back to `queued` with `attempts = 0`. Requires `id`, `module`, `blog_id`, or `all => true`. Returns `int|WP_Error`.
@@ -218,6 +248,16 @@ Fires when a new item is inserted (or a failed item is reset to queued) via `que
 #### `pv/ms-offsite-backups/item_sent/{module}` and `pv/ms-offsite-backups/item_sent`
 
 Fire independently immediately after S3 confirms an operation (verified against the active worker lease) and before the item is removed from the queue: `( QueueItem $item, SendResult $result )`. Module-specific and global listeners are isolated so an exception in a global observer never blocks module confirmation.
+
+Successful PUTs add three nullable fields to `SendResult`. Existing constructor arguments, `etag`, `completedAt` and delete counts remain available. The new fields default to `null` for legacy constructor calls and both delete operations.
+
+| Property | `toArray()` key | PUT value |
+|---|---|---|
+| `versionId` | `version_id` | Opaque final response version, or `null` for a missing, blank or literal `null` header |
+| `sizeBytes` | `size_bytes` | Integer payload length including zero for an empty object |
+| `sha256` | `sha256` | 64 lowercase hex characters covering the exact payload in order |
+
+The ETag is opaque. A receipt records a past confirmation. The recovery worker must independently verify that exact version still exists and matches the size and SHA-256. See [the idempotent consumer example](docs/guides/writing-a-module.md#persisting-put-receipts) for retries and observer failures.
 
 ```php
 add_action(
@@ -318,6 +358,7 @@ add_action(
 wp pv-ms-offsite-backups status
 wp pv-ms-offsite-backups status --by-module
 wp pv-ms-offsite-backups status --format=json
+wp pv-ms-offsite-backups status --site=12 --format=json
 
 # Inspect queued, processing, or parked delete items
 wp pv-ms-offsite-backups list --status=queued --operation=delete
@@ -341,6 +382,50 @@ wp pv-ms-offsite-backups requeue --all
 
 # Explicitly create or upgrade the network queue table (for mu-plugin deploys)
 wp pv-ms-offsite-backups create-table
+```
+
+### Site status JSON
+
+`status --site=12 --format=json` reads the shared table by exact indexed blog ID with no list limit, site switch or live-site restriction. This includes archived blogs, secondary networks and prefix jobs for removed IDs. A prefix job counts as one queue row regardless of key count. Omitting `--site` keeps the existing global output.
+
+On success (exit 0), `groups` contains one row per observed module and operation pair. Missing pairs have zero rows. `stale_leases` counts expired leases within `processing`. The total adds queued, processing and failed once each. `oldest_pending_gmt` is the earliest creation time in UTC among queued or processing rows, including stale ones. It is null when only failures remain or the queue is empty. An empty result has `groups: []` and zero counts. It says nothing about site existence or backup completeness.
+
+```json
+{
+  "available": true,
+  "blog_id": 12,
+  "queued": 1001,
+  "processing": 2,
+  "stale_leases": 1,
+  "failed": 1,
+  "total": 1004,
+  "oldest_pending_gmt": "2026-12-18 09:00:00",
+  "groups": [
+    {
+      "module": "native_media",
+      "operation": "put",
+      "queued": 1001,
+      "processing": 2,
+      "stale_leases": 1,
+      "failed": 1,
+      "total": 1004,
+      "oldest_pending_gmt": "2026-12-18 09:00:00"
+    }
+  ]
+}
+```
+
+On failure (exit 1), read the JSON error from stdout. Codes are `invalid_blog_id` (null ID), `queue_schema_unavailable` (missing or incomplete schema or failed inspection) and `queue_query_failed` (failed aggregate). Treat all three as unavailable. The command does not create tables or schedule cron in scoped mode.
+
+```json
+{
+  "available": false,
+  "blog_id": 12,
+  "error": {
+    "code": "queue_schema_unavailable",
+    "message": "The backup queue schema is missing or incomplete."
+  }
+}
 ```
 
 ## Guides (in source repository)

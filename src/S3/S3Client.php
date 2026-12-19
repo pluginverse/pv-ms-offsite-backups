@@ -98,9 +98,7 @@ final readonly class S3Client {
 
 			// Bound the probe buffer for unknown-size streams to the smaller of
 			// threshold and chunk size so large thresholds never buffer unbounded RAM.
-			$probe_limit = null !== $expected_size
-				? $this->credentials->multipartThreshold
-				: min( $this->credentials->multipartThreshold, $this->credentials->multipartChunkSize );
+			$probe_limit = $expected_size ?? min( $this->credentials->multipartThreshold, $this->credentials->multipartChunkSize );
 
 			$initial = $this->readExactBytes( $file, $probe_limit + 1 );
 
@@ -108,13 +106,13 @@ final readonly class S3Client {
 				return $initial;
 			}
 
-			if ( strlen( $initial ) > $probe_limit ) {
-				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, $initial, $expected_size, $on_part_uploaded );
+			if ( null === $expected_size && strlen( $initial ) > $probe_limit ) {
+				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, $initial, null, $on_part_uploaded );
 			}
 
 			if ( null !== $expected_size && strlen( $initial ) !== $expected_size ) {
 				return new WP_Error(
-					'file_truncated',
+					strlen( $initial ) > $expected_size ? 'file_size_mismatch' : 'file_truncated',
 					sprintf( 'Read %d bytes from source file, expected %d.', strlen( $initial ), $expected_size ),
 					[ 'path' => $local_path, 's3_key' => $key ]
 				);
@@ -139,16 +137,20 @@ final readonly class S3Client {
 	): S3Response|WP_Error {
 		$headers                   = $this->objectHeaders( $content_type, $extra_headers );
 		$headers['content-length'] = (string) strlen( $body );
+		$sha256                    = hash( 'sha256', $body );
 
-		return $this->sendSigned(
+		$response = $this->sendSigned(
 			fn (): S3Request => SigV4Signer::sign(
 				credentials: $this->credentials,
 				method: 'PUT',
 				key: $key,
 				headers: $headers,
 				body: $body,
+				payload_hash: $sha256,
 			)
 		);
+
+		return $response instanceof WP_Error ? $response : $response->withPayload( strlen( $body ), $sha256 );
 	}
 
 	/**
@@ -428,11 +430,15 @@ final readonly class S3Client {
 		$parts       = [];
 		$part_number = 0;
 		$total_sent  = 0;
+		$digest      = hash_init( 'sha256' );
 
 		try {
 			while ( true ) {
 				if ( strlen( $buffer ) < $chunk_size && ! $file->eof() ) {
 					$needed = $chunk_size - strlen( $buffer );
+					if ( null !== $expected_size ) {
+						$needed = min( $needed, $expected_size - $total_sent + 1 );
+					}
 					$read   = $this->readExactBytes( $file, $needed );
 
 					if ( $read instanceof WP_Error ) {
@@ -446,6 +452,12 @@ final readonly class S3Client {
 
 				if ( '' === $buffer ) {
 					break;
+				}
+
+				if ( null !== $expected_size && $total_sent + strlen( $buffer ) > $expected_size ) {
+					$this->abortMultipartUpload( $key, $upload_id );
+
+					return new WP_Error( 'file_size_mismatch', 'Source file exceeded its reported size.', [ 's3_key' => $key ] );
 				}
 
 				$chunk  = substr( $buffer, 0, $chunk_size );
@@ -470,6 +482,8 @@ final readonly class S3Client {
 					return $etag;
 				}
 
+				// Only accepted parts enter the whole-object digest, once and in order.
+				hash_update( $digest, $chunk );
 				$total_sent += strlen( $chunk );
 				$parts[]     = [
 					'part_number' => $part_number,
@@ -501,9 +515,11 @@ final readonly class S3Client {
 
 			if ( $completed instanceof WP_Error ) {
 				$this->abortMultipartUpload( $key, $upload_id );
+
+				return $completed;
 			}
 
-			return $completed;
+			return $completed->withPayload( $total_sent, hash_final( $digest ) );
 		} catch ( Throwable $e ) {
 			$this->abortMultipartUpload( $key, $upload_id );
 
@@ -543,6 +559,7 @@ final readonly class S3Client {
 	}
 
 	private function uploadPart( string $key, string $upload_id, int $part_number, string $chunk ): string|WP_Error {
+		$sha256   = hash( 'sha256', $chunk );
 		$response = $this->sendSigned(
 			fn (): S3Request => SigV4Signer::sign(
 				credentials: $this->credentials,
@@ -556,6 +573,7 @@ final readonly class S3Client {
 					'content-length' => (string) strlen( $chunk ),
 				],
 				body: $chunk,
+				payload_hash: $sha256,
 			)
 		);
 
@@ -610,7 +628,8 @@ final readonly class S3Client {
 
 		$xml = $response->parseXml();
 
-		if ( ! $xml instanceof SimpleXMLElement || 'CompleteMultipartUploadResult' !== $xml->getName() ) {
+		if ( ! $xml instanceof SimpleXMLElement || 'CompleteMultipartUploadResult' !== $xml->getName()
+			|| isset( $xml->Error ) || '' === $response->etag() ) {
 			return new WP_Error(
 				's3_invalid_xml',
 				'S3 CompleteMultipartUpload did not return a valid CompleteMultipartUploadResult.',
@@ -790,17 +809,24 @@ final readonly class S3Client {
 
 	private function streamSize( SplFileObject $file, string $path ): ?int {
 		try {
-			$stat = $file->fstat();
+			$size = $this->reportedSize( $file->fstat() );
 
-			if ( $stat['size'] >= 0 ) {
-				return $stat['size'];
+			if ( null !== $size ) {
+				return $size;
 			}
 		} catch ( \RuntimeException ) {
-			// Fall back to filesize() below.
+			// Fall back to the wrapper's URL stat below.
 		}
 
-		$size = @filesize( $path );
+		return $this->reportedSize( @stat( $path ) );
+	}
 
-		return false !== $size ? $size : null;
+	/**
+	 * Some stream wrappers return false or advertise a negative size.
+	 *
+	 * @param array{size: int}|false $stat
+	 */
+	private function reportedSize( array|false $stat ): ?int {
+		return false !== $stat && $stat['size'] >= 0 ? $stat['size'] : null;
 	}
 }

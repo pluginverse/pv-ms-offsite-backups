@@ -399,6 +399,9 @@ final class Sender {
 				completedAt: time(),
 				etag: $response->etag(),
 				objectsDeleted: 0,
+				versionId: $response->versionId(),
+				sizeBytes: $response->sizeBytes,
+				sha256: $response->sha256,
 			),
 		];
 	}

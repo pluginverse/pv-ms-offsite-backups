@@ -77,6 +77,103 @@ final class S3ClientTest extends WP_UnitTestCase {
 		self::assertSame( 'native_media', $sent->headers['x-amz-meta-module'] );
 		self::assertArrayNotHasKey( 'x-amz-acl', $sent->headers );
 		self::assertSame( 'hello enterprise media backup', $sent->body );
+		self::assertNull( $response->versionId() );
+		self::assertSame( strlen( $sent->body ), $response->sizeBytes );
+		self::assertSame( hash( 'sha256', $sent->body ), $response->sha256 );
+	}
+
+	public function test_unversioned_responses_and_opaque_ids(): void {
+		foreach ( [ [], [ 'X-Amz-Version-Id' => '' ], [ 'x-amz-version-id' => '  ' ], [ 'X-AMZ-VERSION-ID' => ' null ' ] ] as $headers ) {
+			self::assertNull( new S3Response( 200, $headers, '' )->versionId() );
+		}
+		self::assertSame( '0', new S3Response( 200, [ 'X-Amz-Version-ID' => '0' ], '' )->versionId() );
+	}
+
+	public function test_non_seekable_probe_and_retries_hash_only_the_accepted_payload(): void {
+		UploadStream::$bytes = "abc\0defghijkl";
+		UploadStream::$size  = null;
+		$client = new S3Client( $this->credentials( multipartThreshold: 100, multipartChunkSize: 5 ) );
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request, int $attempt ): S3Response {
+				unset( $pre );
+				$this->requests[] = $request;
+				$headers = [ 'X-Amz-Version-Id' => 'ignored' ];
+				if ( str_contains( $request->url, 'uploads=' ) ) {
+					return new S3Response( 200, $headers, '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>' );
+				}
+				if ( 'PUT' === $request->method ) {
+					if ( 1 === $attempt && str_contains( $request->url, 'partNumber=2' ) ) {
+						return new S3Response( 503, $headers, '' );
+					}
+
+					return new S3Response( 200, $headers + [ 'ETag' => '"part"' ], '' );
+				}
+				if ( 1 === $attempt ) {
+					return new S3Response( 200, $headers, " \n<?xml version=\"1.0\"?><Error><Code>InternalError</Code></Error>" );
+				}
+
+				return new S3Response(
+					200,
+					[ 'x-AMZ-Version-Id' => 'Final+/=' ],
+					'<CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><ETag>"opaque-3"</ETag></CompleteMultipartUploadResult>'
+				);
+			},
+			10,
+			3
+		);
+
+		stream_wrapper_register( 'pvstream', UploadStream::class );
+		try {
+			$result = $client->putFile( 'video', 'pvstream://unknown' );
+		} finally {
+			stream_wrapper_unregister( 'pvstream' );
+		}
+
+		self::assertInstanceOf( S3Response::class, $result );
+		self::assertSame( [ 'POST', 'PUT', 'PUT', 'PUT', 'PUT', 'POST', 'POST' ], array_column( $this->requests, 'method' ) );
+		$parts = array_slice( $this->requests, 1, 4 );
+		self::assertSame( [ "abc\0d", 'efghi', 'efghi', 'jkl' ], array_column( $parts, 'body' ) );
+		foreach ( $parts as $part ) {
+			self::assertSame( hash( 'sha256', $part->body ), $part->headers['x-amz-content-sha256'] );
+		}
+		self::assertSame( 'Final+/=', $result->versionId() );
+		self::assertSame( 'opaque-3', $result->etag() );
+		self::assertSame( 13, $result->sizeBytes );
+		self::assertSame( hash( 'sha256', UploadStream::$bytes ), $result->sha256 );
+	}
+
+	public function test_incorrect_stream_lengths_never_put_or_complete(): void {
+		$client = new S3Client( $this->credentials( multipartThreshold: 5, multipartChunkSize: 5 ) );
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request ): S3Response {
+				unset( $pre );
+				$this->requests[] = $request;
+				if ( str_contains( $request->url, 'uploads=' ) ) {
+					return new S3Response( 200, [], '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>' );
+				}
+
+				return new S3Response( 200, [ 'etag' => '"p"' ], '' );
+			},
+			10,
+			2
+		);
+
+		stream_wrapper_register( 'pvstream', UploadStream::class );
+		try {
+			foreach ( [ [ 4, 2 ], [ 5, 9 ], [ 11, 10 ], [ 10, 11 ] ] as [ $size, $actual ] ) {
+				$this->requests      = [];
+				UploadStream::$size  = $size;
+				UploadStream::$bytes = str_repeat( 'x', $actual );
+				$result = $client->putFile( 'video', "pvstream://file-{$size}" );
+				self::assertInstanceOf( WP_Error::class, $result );
+				self::assertSame( $size < $actual ? 'file_size_mismatch' : 'file_truncated', $result->get_error_code() );
+				self::assertSame( $size > 5 ? [ 'POST', 'PUT', 'PUT', 'DELETE' ] : [], array_column( $this->requests, 'method' ) );
+			}
+		} finally {
+			stream_wrapper_unregister( 'pvstream' );
+		}
 	}
 
 	public function test_multipart_upload_sends_sse_and_storage_class_and_completes(): void {
@@ -233,7 +330,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 			static function () use ( &$calls ): S3Response {
 				$calls++;
 				if ( $calls < 3 ) {
-					return new S3Response( 503, [], '<Error><Code>SlowDown</Code><Message>Please reduce rate</Message></Error>' );
+					return new S3Response( 503, [ 'x-amz-version-id' => 'ignore' ], '<Error><Code>SlowDown</Code><Message>Please reduce rate</Message></Error>' );
 				}
 
 				return new S3Response( 200, [ 'etag' => '"ok"' ], '' );
@@ -245,6 +342,9 @@ final class S3ClientTest extends WP_UnitTestCase {
 
 		self::assertInstanceOf( S3Response::class, $ok );
 		self::assertSame( 3, $calls );
+		self::assertNull( $ok->versionId() );
+		self::assertSame( 4, $ok->sizeBytes );
+		self::assertSame( hash( 'sha256', 'data' ), $ok->sha256 );
 
 		// Permanent 403 must NOT retry.
 		remove_all_filters( 'pv/ms-offsite-backups/s3_pre_http_request' );
@@ -294,7 +394,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 				$captured_args = $args;
 
 				return [
-					'headers'  => [ 'etag' => '"via-wp-http"' ],
+					'headers'  => [ 'etag' => '"via-wp-http"', 'X-AmZ-Version-Id' => 'wp-version' ],
 					'body'     => '',
 					'response' => [ 'code' => 200, 'message' => 'OK' ],
 					'cookies'  => [],
@@ -319,6 +419,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 
 			self::assertInstanceOf( S3Response::class, $res );
 			self::assertSame( 'via-wp-http', $res->etag() );
+			self::assertSame( 'wp-version', $res->versionId() );
 			self::assertSame( 0, $captured_args['redirection'] ?? null );
 			self::assertIsArray( $captured_args['headers'] ?? null );
 			self::assertArrayNotHasKey( 'x-amz-grant-read', $captured_args['headers'] );

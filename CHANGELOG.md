@@ -4,6 +4,21 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+### Added
+
+- Successful PUTs now include a nullable S3 version ID, byte count and lowercase SHA-256 in both existing `item_sent` actions. Single and multipart uploads measure the bytes sent, including retries on non-seekable streams. Deletes keep their existing behavior and return null for all three fields.
+- The read-only `resolve_s3_key` filter uses enqueue validation, environment prefix and module/owner customization.
+- The read-only `get_site_status` filter and `status --site=<blog-id> --format=json` report all module and operation groups, stale leases and oldest pending time. Invalid scopes and unavailable queues return errors. Global status is unchanged.
+
+### Fixed
+
+- Expired leases cannot be renewed or used to publish confirmations. Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
+- Enqueue and lookup reject URLs and control characters that trimming could previously hide.
+
+### Upgrade
+
+See [the upgrade instructions](readme.md#upgrading-for-put-receipts). No queue migration, new writer permissions or historical requeue is required.
+
 ## [0.1.0] - 2026-12-13
 
 ### Added

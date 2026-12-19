@@ -25,9 +25,10 @@ final class PathResolver {
 		$message = match ( true ) {
 			'' === $trimmed                                   => 'Relative upload path must not be empty.',
 			strlen( $trimmed ) > self::MAX_PATH_LENGTH        => 'Relative upload path exceeds maximum length.',
-			str_contains( $trimmed, "\0" )                    => 'Relative upload path must not contain null bytes.',
+			str_contains( $path, "\0" )                       => 'Relative upload path must not contain null bytes.',
 			str_contains( $trimmed, '\\' )                    => 'Relative upload path must use forward slashes.',
-			1 === preg_match( '/[\x00-\x1F\x7F]/', $trimmed ) => 'Relative upload path must not contain control characters.',
+			1 === preg_match( '/[\x00-\x1F\x7F]/', $path )    => 'Relative upload path must not contain control characters.',
+			1 === preg_match( '#^[a-z][a-z0-9+.-]*://#i', $trimmed ) => 'Expected an upload-relative path, not a URL.',
 			self::hasDotSegment( $trimmed )                   => 'Relative upload path must not contain dot segments.',
 			default                                           => null,
 		};
@@ -170,9 +171,9 @@ final class PathResolver {
 		$message = match ( true ) {
 			'' === $trimmed                                   => 'S3 key must not be empty.',
 			strlen( $trimmed ) > self::MAX_PATH_LENGTH        => 'S3 key exceeds maximum length.',
-			str_contains( $trimmed, "\0" )                    => 'S3 key must not contain null bytes.',
+			str_contains( $key, "\0" )                        => 'S3 key must not contain null bytes.',
 			str_contains( $trimmed, '\\' )                    => 'S3 key must not contain backslashes.',
-			1 === preg_match( '/[\x00-\x1F\x7F]/', $trimmed ) => 'S3 key must not contain control characters.',
+			1 === preg_match( '/[\x00-\x1F\x7F]/', $key )     => 'S3 key must not contain control characters.',
 			self::hasDotSegment( $trimmed )                   => 'S3 key must not contain dot segments.',
 			str_ends_with( $trimmed, '/' )                    => 'S3 object key must not end with a trailing slash.',
 			default                                           => null,

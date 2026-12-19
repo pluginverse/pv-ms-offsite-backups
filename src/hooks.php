@@ -52,14 +52,21 @@ add_filter( 'pv/ms-offsite-backups/config', [ Config::class, 'defaults' ], 0 );
 register_activation_hook( PV_MS_OFFSITE_BACKUPS_FILE, [ Cron::class, 'activate' ] );
 register_deactivation_hook( PV_MS_OFFSITE_BACKUPS_FILE, [ Cron::class, 'deactivate' ] );
 add_filter( 'pv/ms-offsite-backups/create_tables', [ Schema::class, 'createTables' ] );
-add_action( 'init', [ Schema::class, 'maybeCreateTables' ], 0 );
-add_action( 'init', [ Cron::class, 'maybeSchedule' ], 10 );
+
+// A scoped CLI health check must report a missing schema without repairing it.
+if ( ! defined( 'WP_CLI' ) || ! WP_CLI || ! Cli\BackupCommand::isSiteStatusRequest() ) {
+	add_action( 'init', [ Schema::class, 'maybeCreateTables' ], 0 );
+	add_action( 'init', [ Cron::class, 'maybeSchedule' ], 10 );
+}
 
 // Public shared backup queue API.
 add_filter( 'pv/ms-offsite-backups/queue_item', [ Queue\QueueApi::class, 'filterQueueItem' ], 10, 2 );
 add_filter( 'pv/ms-offsite-backups/queue_many', [ Queue\QueueApi::class, 'filterQueueMany' ], 10, 2 );
 add_filter( 'pv/ms-offsite-backups/queue_delete_prefix', [ Queue\QueueApi::class, 'filterQueueDeletePrefix' ], 10, 4 );
 add_filter( 'pv/ms-offsite-backups/get_status', [ Queue\QueueApi::class, 'filterGetStatus' ], 10, 1 );
+add_filter( 'pv/ms-offsite-backups/get_site_status', [ Queue\QueueApi::class, 'filterGetSiteStatus' ], 10, 2 );
+add_filter( 'pv/ms-offsite-backups/resolve_s3_key', [ Queue\QueueApi::class, 'filterResolveS3Key' ], 10, 5 );
+add_filter( 'default_site_option_main_site', [ Multisite::class, 'readMainSiteDefault' ], 10, 3 );
 add_filter( 'pv/ms-offsite-backups/requeue_failed', [ Queue\QueueApi::class, 'filterRequeueFailed' ], 10, 2 );
 
 // Single S3 sender (doubles as the recurring network WP-Cron hook).

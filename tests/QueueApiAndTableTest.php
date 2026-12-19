@@ -73,6 +73,173 @@ final class QueueApiAndTableTest extends WP_UnitTestCase {
 		self::assertSame( 'entry:99', $sub_item->objectRef );
 	}
 
+	public function test_read_only_key_lookup_shares_enqueue_context_and_validation(): void {
+		$hook = 'pv/ms-offsite-backups/resolve_s3_key';
+		$path = '/2026//12/Logo.png';
+		add_filter( 'pv/ms-offsite-backups/config', static fn ( array $config ): array => [ 's3_key_prefix' => 'prod/' ] + $config );
+		Config::reset();
+		self::assertSame( 'prod/wp-content/uploads/2026/12/Logo.png', apply_filters( $hook, null, get_main_site_id(), $path ) );
+		foreach ( [ 12, 123 ] as $id ) {
+			self::assertSame( "prod/wp-content/uploads/sites/{$id}/2026/12/Logo.png", apply_filters( $hook, null, $id, $path ) );
+		}
+		foreach ( [ '', '/', '../escape', 'a/./file', "bad\0", "a\nb", 'a\\b', 'https://invalid/file', 'dir/', str_repeat( 'x', 1025 ), [] ] as $bad ) {
+			self::assertInstanceOf( WP_Error::class, apply_filters( $hook, null, 12, $bad ) );
+		}
+		add_filter(
+			'pv/ms-offsite-backups/s3_key',
+			static fn ( string $key, int $id, string $relative, string $module, string $ref ): string =>
+				'bad' === $module ? '../bad' : "{$module}/{$ref}/{$id}/{$relative}/{$key}",
+			10,
+			5
+		);
+		self::assertInstanceOf( WP_Error::class, apply_filters( $hook, null, 12, $path, 'bad' ) );
+		self::assertSame( 'native_media//12/2026/12/Logo.png/prod/wp-content/uploads/sites/12/2026/12/Logo.png', apply_filters( $hook, null, 12, $path ) );
+		$resolved = apply_filters( $hook, null, 12, $path, ' portfolio ', 17 );
+		self::assertSame( 'portfolio/17/12/2026/12/Logo.png/prod/wp-content/uploads/sites/12/2026/12/Logo.png', $resolved );
+		self::assertSame( 0, QueueTable::stats()->total );
+		$item_id = QueueApi::enqueueItem( 12, $path, ' portfolio ', 17 );
+		self::assertIsInt( $item_id );
+		self::assertSame( $resolved, QueueTable::get( $item_id )?->s3Key );
+	}
+
+	public function test_site_status_is_exact_complete_and_read_only(): void {
+		$batch = [];
+		for ( $i = 1; $i <= 1001; $i++ ) {
+			$batch[] = [ 'blog_id' => 12, 'module' => 'native_media', 'relative_path' => "batch/{$i}.jpg" ];
+		}
+		self::assertSame( 1001, QueueApi::enqueueMany( $batch )['queued'] );
+		QueueApi::enqueueItem( 123, 'batch/1.jpg', 'native_media' );
+		QueueApi::enqueueItem( 12, 'gone.jpg', 'native_media', '', Operation::Delete );
+		$wpdb = Schema::db();
+		foreach ( [ 'stale', 'live', 'failed' ] as $state ) {
+			$id = QueueApi::enqueueItem( 12, "{$state}.jpg", 'portfolio' );
+			self::assertIsInt( $id );
+			$lease = QueueTable::claim( $id, 300 );
+			self::assertIsString( $lease );
+			if ( 'stale' === $state ) {
+				$wpdb->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -60 ), 'created_gmt' => '2020-01-01 00:00:00' ], [ 'id' => $id ] );
+			} elseif ( 'failed' === $state ) {
+				self::assertTrue( QueueTable::markFailed( $id, $lease, 'error', 'failure' ) );
+				$wpdb->update( Schema::queueTable(), [ 'created_gmt' => '2019-01-01 00:00:00' ], [ 'id' => $id ] );
+			}
+		}
+
+		$queries = [];
+		$record = static function ( string $query ) use ( &$queries ): string {
+			$queries[] = $query;
+
+			return $query;
+		};
+		$unexpected = static function (): never {
+			self::fail( 'Read attempted to switch sites, resolve credentials or send HTTP.' );
+		};
+		$hooks = [ 'switch_blog', 'pv/ms-offsite-backups/s3_credentials', 'pv/ms-offsite-backups/s3_pre_http_request', 'pre_http_request' ];
+		foreach ( $hooks as $hook ) {
+			add_action( $hook, $unexpected );
+		}
+		add_filter( 'query', $record );
+		try {
+			$status = apply_filters( 'pv/ms-offsite-backups/get_site_status', null, '12' );
+			$key = apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, 12, 'batch/1.jpg' );
+		} finally {
+			remove_filter( 'query', $record );
+			foreach ( $hooks as $hook ) {
+				remove_action( $hook, $unexpected );
+			}
+		}
+		self::assertSame( 'wp-content/uploads/sites/12/batch/1.jpg', $key );
+		foreach ( $queries as $query ) {
+			self::assertMatchesRegularExpression( '/^(SELECT|SHOW) /i', $query );
+		}
+		$aggregates = array_values( array_filter( $queries, static fn ( string $sql ): bool => str_contains( $sql, 'GROUP BY module, operation' ) ) );
+		self::assertCount( 1, $aggregates );
+		self::assertStringContainsString( 'WHERE blog_id = 12', $aggregates[0] );
+		self::assertStringNotContainsString( 'LIMIT', $aggregates[0] );
+		$plan = $wpdb->get_row( 'EXPLAIN ' . $aggregates[0], ARRAY_A );
+		self::assertIsArray( $plan );
+		self::assertSame( 'blog_op_key', $plan['key'] );
+
+		self::assertIsArray( $status );
+		self::assertTrue( $status['available'] );
+		self::assertSame( 12, $status['blog_id'] );
+		self::assertSame( 1002, $status['queued'] );
+		self::assertSame( 2, $status['processing'] );
+		self::assertSame( 1, $status['stale_leases'] );
+		self::assertSame( 1, $status['failed'] );
+		self::assertSame( 1005, $status['total'] );
+		self::assertSame( '2020-01-01 00:00:00', $status['oldest_pending_gmt'] );
+		$groups = $status['groups'];
+		self::assertIsArray( $groups );
+		self::assertSame( [ 'native_media', 'native_media', 'portfolio' ], array_column( $groups, 'module' ) );
+		self::assertSame( [ 'delete', 'put', 'put' ], array_column( $groups, 'operation' ) );
+		self::assertSame( [ 1, 1001, 0 ], array_column( $groups, 'queued' ) );
+		self::assertSame( [ 0, 0, 2 ], array_column( $groups, 'processing' ) );
+		self::assertSame( [ 0, 0, 1 ], array_column( $groups, 'stale_leases' ) );
+		self::assertSame( [ 0, 0, 1 ], array_column( $groups, 'failed' ) );
+		self::assertSame( 1006, QueueTable::stats()->total );
+	}
+
+	public function test_archived_secondary_network_and_removed_blog_status(): void {
+		$network = self::factory()->network->create_and_get();
+		$site = self::factory()->blog->create( [ 'network_id' => $network->id, 'domain' => $network->domain, 'path' => $network->path ] );
+		update_blog_status( $site, 'archived', '1' );
+		QueueApi::enqueueItem( $site, 'image.jpg', 'native_media' );
+		$hook = 'pv/ms-offsite-backups/get_site_status';
+		$archived = apply_filters( $hook, null, $site );
+		self::assertIsArray( $archived );
+		self::assertSame( 1, $archived['queued'] );
+		self::assertSame( "wp-content/uploads/sites/{$site}/image.jpg", apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, $site, 'image.jpg' ) );
+
+		// Force a cold root lookup while the caller is on another network.
+		delete_network_option( $network->id, 'main_site' );
+		$primary = static fn (): int => $network->id;
+		add_filter( 'get_main_network_id', $primary );
+		try {
+			self::assertSame( 'wp-content/uploads/image.jpg', apply_filters( 'pv/ms-offsite-backups/resolve_s3_key', null, $site, 'image.jpg' ) );
+			self::assertFalse( get_network_option( $network->id, 'main_site' ) );
+		} finally {
+			remove_filter( 'get_main_network_id', $primary );
+		}
+
+		$removed = self::factory()->blog->create();
+		self::assertNotWPError( wp_delete_site( $removed ) );
+		$status = apply_filters( $hook, null, $removed );
+		self::assertIsArray( $status );
+		self::assertSame( 1, $status['total'] );
+		self::assertIsArray( $status['groups'] );
+		self::assertSame( [ 'delete_prefix' ], array_column( $status['groups'], 'operation' ) );
+		$empty = apply_filters( $hook, null, 999999 );
+		self::assertIsArray( $empty );
+		self::assertTrue( $empty['available'] );
+		self::assertSame( 0, $empty['total'] );
+		self::assertNull( $empty['oldest_pending_gmt'] );
+		self::assertSame( [], $empty['groups'] );
+	}
+
+	public function test_read_errors_do_not_fall_back_to_another_site_or_an_empty_queue(): void {
+		$hook = 'pv/ms-offsite-backups/get_site_status';
+		foreach ( [ null, false, true, 0, -12, 12.5, '012', ' 12', '12abc', '1e2', '9999999999999999999999999', [] ] as $bad ) {
+			foreach ( [ $hook, 'pv/ms-offsite-backups/resolve_s3_key' ] as $read ) {
+				$result = apply_filters( $read, null, $bad, 'photo.png' );
+				self::assertInstanceOf( WP_Error::class, $result );
+				self::assertSame( 'invalid_blog_id', $result->get_error_code() );
+			}
+		}
+
+		foreach ( [ 'SHOW COLUMNS' => 'queue_schema_unavailable', 'GROUP BY module, operation' => 'queue_query_failed' ] as $needle => $code ) {
+			$fail = static fn ( string $sql ): string => str_contains( $sql, $needle ) ? 'SELECT * FROM pv_missing_test_table' : $sql;
+			add_filter( 'query', $fail );
+			try {
+				$result = apply_filters( $hook, null, 12 );
+				self::assertInstanceOf( WP_Error::class, $result );
+				self::assertSame( $code, $result->get_error_code() );
+				self::assertSame( 12, $result->get_error_data() );
+			} finally {
+				remove_filter( 'query', $fail );
+			}
+		}
+	}
+
 	public function test_path_and_prefix_validation_rejects_unsafe_inputs(): void {
 		$subsite_id = self::factory()->blog->create();
 

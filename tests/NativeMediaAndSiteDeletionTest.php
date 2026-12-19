@@ -15,6 +15,7 @@ use PV\MsOffsiteBackups\S3\S3Response;
 use PV\MsOffsiteBackups\Schema;
 use PV\MsOffsiteBackups\Sender\RunResult;
 use PV\MsOffsiteBackups\Sender\Sender;
+use PV\MsOffsiteBackups\Sender\SendResult;
 use WP_UnitTestCase;
 
 final class NativeMediaAndSiteDeletionTest extends WP_UnitTestCase {
@@ -92,12 +93,25 @@ final class NativeMediaAndSiteDeletionTest extends WP_UnitTestCase {
 		self::assertSame( 1, QueueTable::stats()->queued );
 
 		// Draining sends original file to S3 and stamps backup_sent_at.
-		$run1 = Sender::processQueue();
+		$receipts = [];
+		$observer = static function ( QueueItem $item, SendResult $result ) use ( &$receipts ): void {
+			$receipts[] = [ $item->blogId, $item->objectRef, $result->s3Key, $result->sizeBytes, $result->sha256 ];
+		};
+		add_action( 'pv/ms-offsite-backups/item_sent/native_media', $observer, 20, 2 );
+		try {
+			$run1 = Sender::processQueue();
+		} finally {
+			remove_action( 'pv/ms-offsite-backups/item_sent/native_media', $observer, 20 );
+		}
 		self::assertInstanceOf( RunResult::class, $run1 );
 		self::assertSame( 1, $run1->succeeded );
 
 		$expected_key = sprintf( 'wp-content/uploads/sites/%d/2026/12/hero.jpg', $subsite_id );
 		self::assertSame( 'original-image-bytes', $this->s3Bucket[ $expected_key ] ?? null );
+		self::assertSame(
+			[ [ $subsite_id, (string) $attachment_id, $expected_key, strlen( 'original-image-bytes' ), hash( 'sha256', 'original-image-bytes' ) ] ],
+			$receipts
+		);
 
 		$first_sent_at = Multisite::withSite(
 			$subsite_id,

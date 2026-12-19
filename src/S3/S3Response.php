@@ -16,13 +16,20 @@ final class S3Response {
 	private bool $xmlAttempted = false;
 
 	/**
-	 * @param array<string, string> $headers Lowercased response header map.
+	 * @param array<string, string> $headers Response header map.
 	 */
 	public function __construct(
 		public readonly int $statusCode,
 		public readonly array $headers,
 		public readonly string $body,
+		public readonly ?int $sizeBytes = null,
+		public readonly ?string $sha256 = null,
 	) {
+	}
+
+	/** Attach locally measured payload details only after S3 confirms the PUT. */
+	public function withPayload( int $size_bytes, string $sha256 ): self {
+		return new self( $this->statusCode, $this->headers, $this->body, $size_bytes, $sha256 );
 	}
 
 	public function isSuccess(): bool {
@@ -30,11 +37,25 @@ final class S3Response {
 	}
 
 	public function header( string $name ): string {
-		return $this->headers[ strtolower( $name ) ] ?? '';
+		return array_change_key_case( $this->headers )[ strtolower( $name ) ] ?? '';
+	}
+
+	public function versionId(): ?string {
+		$id = trim( $this->header( 'x-amz-version-id' ) );
+
+		return '' === $id || 'null' === $id ? null : $id;
 	}
 
 	public function etag(): string {
-		return trim( $this->header( 'etag' ), '"' );
+		$etag = $this->header( 'etag' );
+		if ( '' === $etag ) {
+			$xml = $this->parseXml();
+			if ( 'CompleteMultipartUploadResult' === $xml?->getName() ) {
+				$etag = trim( (string) $xml->ETag );
+			}
+		}
+
+		return trim( $etag, '"' );
 	}
 
 	/**
@@ -85,7 +106,7 @@ final class S3Response {
 		$previous = libxml_use_internal_errors( true );
 
 		try {
-			$xml             = simplexml_load_string( $this->body, SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOCDATA );
+			$xml             = simplexml_load_string( ltrim( $this->body ), SimpleXMLElement::class, LIBXML_NONET | LIBXML_NOCDATA );
 			$this->parsedXml = $xml instanceof SimpleXMLElement ? $xml : null;
 
 			return $this->parsedXml;

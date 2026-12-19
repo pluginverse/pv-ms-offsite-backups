@@ -18,6 +18,9 @@ final readonly class SendResult {
 		public int $completedAt,
 		public string $etag = '',
 		public int $objectsDeleted = 0,
+		public ?string $versionId = null,
+		public ?int $sizeBytes = null,
+		public ?string $sha256 = null,
 	) {
 	}
 
@@ -28,6 +31,9 @@ final readonly class SendResult {
 	 *     completed_at: int,
 	 *     etag: string,
 	 *     objects_deleted: int,
+	 *     version_id: ?string,
+	 *     size_bytes: ?int,
+	 *     sha256: ?string,
 	 * }
 	 */
 	public function toArray(): array {
@@ -37,6 +43,9 @@ final readonly class SendResult {
 			'completed_at'    => $this->completedAt,
 			'etag'            => $this->etag,
 			'objects_deleted' => $this->objectsDeleted,
+			'version_id'      => $this->versionId,
+			'size_bytes'      => $this->sizeBytes,
+			'sha256'          => $this->sha256,
 		];
 	}
 }

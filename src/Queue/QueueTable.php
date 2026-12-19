@@ -26,6 +26,15 @@ use WP_Error;
  * - Workers claim rows with an atomic lease (`lease_token` + `lease_until_gmt`),
  *   renew leases during long uploads/listings, and verify lease ownership on
  *   every state transition.
+ *
+ * @phpstan-type SiteGroup array{
+ *     module: string, operation: string, queued: int, processing: int, stale_leases: int,
+ *     failed: int, total: int, oldest_pending_gmt: ?string
+ * }
+ * @phpstan-type SiteStatus array{
+ *     available: true, blog_id: int, queued: int, processing: int, stale_leases: int,
+ *     failed: int, total: int, oldest_pending_gmt: ?string, groups: list<SiteGroup>
+ * }
  */
 final class QueueTable {
 
@@ -426,13 +435,14 @@ final class QueueTable {
 		$suppressed = $wpdb->suppress_errors();
 		$updated    = $wpdb->query(
 			$wpdb->prepare(
-				'UPDATE %i SET lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s',
+				'UPDATE %i SET lease_until_gmt = %s, updated_gmt = %s WHERE id = %d AND status = %s AND lease_token = %s AND lease_until_gmt >= %s',
 				Schema::queueTable(),
 				$lease,
 				$now,
 				$id,
 				QueueStatus::Processing->value,
-				$lease_token
+				$lease_token,
+				$now
 			) ?? ''
 		);
 		$wpdb->suppress_errors( $suppressed );
@@ -447,11 +457,12 @@ final class QueueTable {
 		$wpdb = Schema::db();
 		$row  = $wpdb->get_var(
 			$wpdb->prepare(
-				'SELECT id FROM %i WHERE id = %d AND status = %s AND lease_token = %s LIMIT 1',
+				'SELECT id FROM %i WHERE id = %d AND status = %s AND lease_token = %s AND lease_until_gmt >= %s LIMIT 1',
 				Schema::queueTable(),
 				$id,
 				QueueStatus::Processing->value,
-				$lease_token
+				$lease_token,
+				self::now()
 			)
 		);
 
@@ -746,6 +757,79 @@ final class QueueTable {
 		}
 
 		return $items;
+	}
+
+	/**
+	 * One indexed snapshot, including jobs for archived or removed blogs on any
+	 * network. Stale leases are a subset of processing, as in global status.
+	 *
+	 * @return SiteStatus|WP_Error
+	 */
+	public static function siteStats( int $blog_id ): array|WP_Error {
+		$table = Schema::queueTable();
+		if ( ! Schema::schemaIsComplete( $table ) ) {
+			return new WP_Error( 'queue_schema_unavailable', 'The backup queue schema is missing or incomplete.', $blog_id );
+		}
+
+		$wpdb       = Schema::db();
+		$suppressed = $wpdb->suppress_errors();
+		try {
+			// get_results() alone can turn a failed or filtered query into an empty list.
+			$count = $wpdb->query(
+				$wpdb->prepare(
+					"SELECT module, operation, COUNT(*) AS total,
+						SUM(status = 'queued') AS queued,
+						SUM(status = 'processing') AS processing,
+						SUM(status = 'processing' AND lease_until_gmt < %s) AS stale_leases,
+						SUM(status = 'failed') AS failed,
+						MIN(CASE WHEN status IN ('queued', 'processing') THEN created_gmt END) AS oldest_pending_gmt
+					FROM %i FORCE INDEX (blog_op_key)
+					WHERE blog_id = %d
+					GROUP BY module, operation ORDER BY module, operation",
+					self::now(),
+					$table,
+					$blog_id
+				) ?? ''
+			);
+			if ( ! is_int( $count ) || '' !== $wpdb->last_error ) {
+				return new WP_Error( 'queue_query_failed', 'Could not read the site backup queue.', $blog_id );
+			}
+			/** @var list<object{module: string, operation: string, queued: string, processing: string, stale_leases: string, failed: string, total: string, oldest_pending_gmt: ?string}> $rows */
+			$rows = $wpdb->last_result;
+		} finally {
+			$wpdb->suppress_errors( $suppressed );
+		}
+
+		$groups = [];
+		$oldest = null;
+		foreach ( $rows as $row ) {
+			$pending = $row->oldest_pending_gmt;
+			if ( null !== $pending && ( null === $oldest || $pending < $oldest ) ) {
+				$oldest = $pending;
+			}
+			$groups[] = [
+				'module'             => $row->module,
+				'operation'          => $row->operation,
+				'queued'             => (int) $row->queued,
+				'processing'         => (int) $row->processing,
+				'stale_leases'       => (int) $row->stale_leases,
+				'failed'             => (int) $row->failed,
+				'total'              => (int) $row->total,
+				'oldest_pending_gmt' => $pending,
+			];
+		}
+
+		return [
+			'available'          => true,
+			'blog_id'            => $blog_id,
+			'queued'             => array_sum( array_column( $groups, 'queued' ) ),
+			'processing'         => array_sum( array_column( $groups, 'processing' ) ),
+			'stale_leases'       => array_sum( array_column( $groups, 'stale_leases' ) ),
+			'failed'             => array_sum( array_column( $groups, 'failed' ) ),
+			'total'              => array_sum( array_column( $groups, 'total' ) ),
+			'oldest_pending_gmt' => $oldest,
+			'groups'             => $groups,
+		];
 	}
 
 	/**

@@ -77,6 +77,156 @@ final class SenderTest extends WP_UnitTestCase {
 		parent::tear_down();
 	}
 
+	public function test_put_receipts_and_delete_defaults_reach_both_existing_hooks(): void {
+		$site = get_current_blog_id();
+		$payloads = [ 'short' => "x\0y", 'empty' => '' ];
+		foreach ( $payloads as $ref => $bytes ) {
+			$this->writeSiteUpload( $site, "{$ref}.bin", $bytes );
+			QueueApi::enqueueItem( $site, "{$ref}.bin", 'custom_module', $ref );
+		}
+		QueueApi::enqueueItem( $site, 'gone.bin', 'custom_module', 'gone', Operation::Delete );
+		$events = [];
+		foreach ( [ 'item_sent/custom_module', 'item_sent' ] as $hook ) {
+			add_action(
+				'pv/ms-offsite-backups/' . $hook,
+				static function ( QueueItem $item, SendResult $result ) use ( &$events, $hook ): void {
+					$events[ $hook ][ $item->objectRef ] = $result;
+				},
+				10,
+				2
+			);
+		}
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request ): S3Response {
+				unset( $pre );
+				$this->s3Requests[] = $request;
+				if ( 'DELETE' === $request->method ) {
+					return new S3Response( 204, [ 'x-amz-version-id' => 'marker-version' ], '' );
+				}
+
+				$headers = '' === $request->body ? [] : [ 'X-Amz-Version-ID' => 'v1' ];
+
+				return new S3Response( 200, $headers + [ 'ETag' => '"unchanged"' ], '' );
+			},
+			10,
+			2
+		);
+
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( 3, $run->succeeded );
+		self::assertSame( [ 'PUT', 'PUT', 'DELETE' ], array_column( $this->s3Requests, 'method' ) );
+		self::assertStringNotContainsString( 'versionId', $this->s3Requests[2]->url );
+		self::assertSame( $events['item_sent/custom_module'], $events['item_sent'] );
+		foreach ( $payloads as $ref => $bytes ) {
+			$receipt = $events['item_sent'][ $ref ];
+			self::assertSame( 'unchanged', $receipt->etag );
+			self::assertSame( '' === $bytes ? null : 'v1', $receipt->versionId );
+			self::assertSame( strlen( $bytes ), $receipt->sizeBytes );
+			self::assertSame( hash( 'sha256', $bytes ), $receipt->sha256 );
+			self::assertSame( $receipt->versionId, $receipt->toArray()['version_id'] );
+			self::assertSame( $receipt->sizeBytes, $receipt->toArray()['size_bytes'] );
+			self::assertSame( $receipt->sha256, $receipt->toArray()['sha256'] );
+		}
+
+		$delete = $events['item_sent']['gone'];
+		$legacy = new SendResult( Operation::Delete, $delete->s3Key, $delete->completedAt, '', 1 );
+		self::assertSame( $legacy->toArray(), $delete->toArray() );
+		self::assertNull( $delete->versionId );
+		self::assertNull( $delete->sizeBytes );
+		self::assertNull( $delete->sha256 );
+	}
+
+	/** @return array<string, array{string, list<string>}> */
+	public static function multipartOutcomes(): array {
+		$complete = [ 'POST', 'PUT', 'PUT', 'POST' ];
+
+		return [
+			'confirmed'           => [ 'ok', $complete ],
+			'expired on part'     => [ 'expired', [ 'POST', 'PUT', 'DELETE' ] ],
+			'stolen on complete'  => [ 'stolen', $complete ],
+			'error in HTTP 200'   => [ 'error', [ ...$complete, 'DELETE' ] ],
+			'truncated XML'       => [ 'truncated', [ ...$complete, 'DELETE' ] ],
+			'incomplete result'   => [ 'incomplete', [ ...$complete, 'DELETE' ] ],
+		];
+	}
+
+	/**
+	 * @dataProvider multipartOutcomes
+	 * @param list<string> $methods
+	 */
+	public function test_multipart_only_confirms_complete_upload_with_live_lease( string $outcome, array $methods ): void {
+		$site = get_current_blog_id();
+		$body = str_repeat( 'x', Config::MIN_MULTIPART_BYTES ) . 'tail';
+		$this->writeSiteUpload( $site, 'large.bin', $body );
+		$id = QueueApi::enqueueItem( $site, 'large.bin', 'custom_module' );
+		self::assertIsInt( $id );
+		$events = [];
+		$observe = static function ( QueueItem $item, SendResult $result ) use ( &$events ): void {
+			$events[] = [ $item->id, $result->toArray() ];
+		};
+		add_action( 'pv/ms-offsite-backups/item_sent/custom_module', $observe, 10, 2 );
+		add_action( 'pv/ms-offsite-backups/item_sent', $observe, 10, 2 );
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request ) use ( $id, $outcome ): S3Response {
+				unset( $pre );
+				$this->s3Requests[] = $request;
+				if ( str_contains( $request->url, 'uploads=' ) ) {
+					return new S3Response( 200, [], '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>' );
+				}
+				if ( 'DELETE' === $request->method ) {
+					return new S3Response( 204, [], '' );
+				}
+				if ( 'PUT' === $request->method ) {
+					if ( 'expired' === $outcome ) {
+						Schema::db()->update( Schema::queueTable(), [ 'lease_until_gmt' => QueueTable::now( -10 ) ], [ 'id' => $id ] );
+					}
+
+					return new S3Response( 200, [ 'etag' => 'part', 'x-amz-version-id' => 'ignore' ], '' );
+				}
+				if ( 'stolen' === $outcome ) {
+					Schema::db()->update( Schema::queueTable(), [ 'lease_token' => 'another-worker' ], [ 'id' => $id ] );
+				}
+				$xml = match ( $outcome ) {
+					'error'      => '<Error><Code>InvalidPart</Code></Error>',
+					'truncated'  => '<CompleteMultipartUploadResult>',
+					'incomplete' => '<CompleteMultipartUploadResult/>',
+					default      => '<CompleteMultipartUploadResult><ETag>"opaque-2"</ETag></CompleteMultipartUploadResult>',
+				};
+
+				return new S3Response( 200, [ 'X-Amz-Version-ID' => 'final' ], $xml );
+			},
+			10,
+			2
+		);
+
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( $methods, array_column( $this->s3Requests, 'method' ) );
+		if ( 'ok' !== $outcome ) {
+			self::assertSame( 0, $run->succeeded );
+			self::assertSame( [], $events );
+			$item = QueueTable::get( $id );
+			self::assertInstanceOf( QueueItem::class, $item );
+			if ( 'error' === $outcome ) {
+				self::assertSame( 's3_invalidpart', $item->lastErrorCode );
+			}
+
+			return;
+		}
+
+		self::assertSame( 1, $run->succeeded );
+		self::assertCount( 2, $events );
+		self::assertSame( $events[0], $events[1] );
+		self::assertSame( $id, $events[0][0] );
+		self::assertSame( 'final', $events[0][1]['version_id'] );
+		self::assertSame( 'opaque-2', $events[0][1]['etag'] );
+		self::assertSame( strlen( $body ), $events[0][1]['size_bytes'] );
+		self::assertSame( hash( 'sha256', $body ), $events[0][1]['sha256'] );
+	}
+
 	public function test_retries_failed_item_across_runs_without_blocking_others_and_exhausts_at_five(): void {
 		$subsite_id = self::factory()->blog->create();
 
@@ -284,7 +434,17 @@ final class SenderTest extends WP_UnitTestCase {
 		self::assertSame( 0, $pending->attempts );
 
 		// With allow_mass_delete => true, all 3 keys are batch-deleted and queue row removed.
+		$sent = [];
+		add_action(
+			'pv/ms-offsite-backups/item_sent',
+			static function ( QueueItem $item, SendResult $result ) use ( &$sent ): void {
+				$sent[] = [ $item->operation, $result->objectsDeleted, $result->versionId, $result->sizeBytes, $result->sha256 ];
+			},
+			10,
+			2
+		);
 		$override = Sender::processQueue( [ 'allow_mass_delete' => true ] );
+		self::assertSame( [ [ Operation::DeletePrefix, 3, null, null, null ] ], $sent );
 		self::assertInstanceOf( RunResult::class, $override );
 		self::assertFalse( $override->stoppedByDeleteCap );
 		self::assertSame( 1, $override->succeeded );
