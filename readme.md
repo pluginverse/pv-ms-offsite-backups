@@ -92,7 +92,7 @@ Configure queue behavior, budgets, cron cadence, and logging. Defaults enter at 
 | `time_budget_seconds` | float | `45.0` | Maximum wall-clock seconds per cron run (`0.0` = unlimited) |
 | `max_attempts` | int | `5` | Failed runs before an item moves to `failed` and stops retrying |
 | `delete_cap_per_run` | int | `500` | Maximum deletes allowed in one run before parking deletes and alerting (`0` = disabled) |
-| `lease_seconds` | int | `300` | Seconds per lease. The sender renews before each S3 attempt, including retries, and during long source reads as bytes arrive. It raises shorter leases to the filtered request timeout plus 15 seconds for the run and logs a warning. |
+| `lease_seconds` | int | `300` | Seconds per lease. The sender renews before each S3 attempt, including retries, during long source reads as bytes arrive, and before each `item_sent` action. It raises shorter leases to the filtered request timeout plus 15 seconds for the run and logs a warning. |
 | `circuit_breaker_threshold` | int | `5` | Consecutive retryable failures in one run before aborting early (`0` = disabled); systemic auth/bucket errors trip immediately |
 | `cron_enabled` | bool | `true` | Automatically schedule (or unschedule when `false`) the primary-site recurring cron event |
 | `cron_schedule` | string | `'hourly'` | WP-Cron recurrence for `pv/ms-offsite-backups/process_queue` |
@@ -247,9 +247,9 @@ Fires when a new item is inserted (or a failed item is reset to queued) via `que
 
 #### `pv/ms-offsite-backups/item_sent/{module}` and `pv/ms-offsite-backups/item_sent`
 
-Fire independently immediately after S3 confirms an operation (verified against the active worker lease) and before the item is removed from the queue: `( QueueItem $item, SendResult $result )`. The module action runs first. The sender checks the lease again before the global action. An exception in a global observer never blocks module confirmation.
+After S3 confirms an operation, the sender passes `( QueueItem $item, SendResult $result )` to the module action first and the global action second, before removing the queue row. The sender renews the live lease before each action, so each gets a full lease period. An exception in a global observer never blocks module confirmation.
 
-If the lease expires before either action, the sender skips the remaining notifications. A PUT stays available for retry, so a module listener can see another confirmation. A fully confirmed delete or prefix delete can still count as successful and retire under the original token without firing either action. This avoids writing another delete marker. A replacement worker's row is never retired by the old token.
+If renewal fails, the sender skips any remaining notifications. A PUT stays available for retry, so a module listener can see another confirmation. A fully confirmed delete or prefix delete can still count as successful and retire under the original token, even if one or both actions were skipped. This avoids writing another delete marker. A replacement worker's row is never retired by the old token.
 
 Successful PUTs add three nullable fields to `SendResult`. Existing constructor arguments, `etag`, `completedAt` and delete counts remain available. The new fields default to `null` for legacy constructor calls and both delete operations.
 

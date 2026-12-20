@@ -243,7 +243,7 @@ final class Sender {
 				$send_result          = $outcome['result'];
 				$deleted_objects     += $send_result->objectsDeleted;
 
-				if ( ! self::notifyItemSent( $item, $send_result, $lease ) ) {
+				if ( ! self::notifyItemSent( $item, $send_result, $lease, $lease_seconds ) ) {
 					// Avoid replaying a confirmed delete marker after a timeout. The
 					// token check leaves a reclaimed row entirely to its new owner.
 					if ( Operation::Put !== $item->operation && QueueTable::deleteWithLease( $item->id, $lease ) ) {
@@ -700,13 +700,11 @@ final class Sender {
 	}
 
 	/**
-	 * Fires module-specific confirmation and global notification independently
-	 * so an exception in a global observer cannot prevent the owning module from
-	 * recording confirmation state. Return false on lease loss so an interrupted
-	 * PUT remains available for a new worker to confirm.
+	 * Give each action a full lease, independent of time spent uploading or
+	 * running the previous action. Leave an interrupted PUT available for retry.
 	 */
-	private static function notifyItemSent( QueueItem $item, SendResult $result, string $lease ): bool {
-		if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+	private static function notifyItemSent( QueueItem $item, SendResult $result, string $lease, int $lease_seconds ): bool {
+		if ( ! QueueTable::renewLease( $item->id, $lease, $lease_seconds ) ) {
 			return false;
 		}
 
@@ -727,8 +725,7 @@ final class Sender {
 			);
 		}
 
-		// A module listener may block long enough for another worker to claim the row.
-		if ( ! QueueTable::holdsLease( $item->id, $lease ) ) {
+		if ( ! QueueTable::renewLease( $item->id, $lease, $lease_seconds ) ) {
 			return false;
 		}
 

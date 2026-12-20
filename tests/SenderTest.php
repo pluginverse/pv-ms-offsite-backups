@@ -172,13 +172,7 @@ final class SenderTest extends WP_UnitTestCase {
 			function ( mixed $pre, S3Request $request, int $attempt ) use ( $id ): S3Response {
 				$this->s3Requests[] = $request;
 				// Simulate 120s + 120s + 70s per operation without a real wait.
-				$wpdb = Schema::db();
-				$wpdb->query( $wpdb->prepare(
-					'UPDATE %i SET lease_until_gmt = DATE_SUB(lease_until_gmt, INTERVAL %d SECOND) WHERE id = %d',
-					Schema::queueTable(),
-					$attempt < 3 ? 120 : 70,
-					$id
-				) ?? '' );
+				self::elapseLeaseTime( $id, $attempt < 3 ? 120 : 70 );
 				if ( $attempt < 3 ) {
 					return new S3Response( 503, [], '' );
 				}
@@ -753,6 +747,39 @@ final class SenderTest extends WP_UnitTestCase {
 		self::assertSame( 1, $this->s3RequestCount() );
 	}
 
+	public function test_each_item_sent_action_gets_a_full_lease_after_a_slow_put(): void {
+		$site = get_current_blog_id();
+		$this->writeSiteUpload( $site, 'slow-listener.bin', 'ok' );
+		$id = QueueApi::enqueueItem( $site, 'slow-listener.bin', 'custom_module' );
+		self::assertIsInt( $id );
+
+		// The request and module action each fit the 300s lease, but together exceed it.
+		add_filter( 'pv/ms-offsite-backups/s3_pre_http_request', function ( mixed $pre, S3Request $request ) use ( $id ): S3Response {
+			$this->s3Requests[] = $request;
+			self::elapseLeaseTime( $id, 110 );
+			return new S3Response( 200, [], '' );
+		}, 10, 2 );
+
+		$deadlines = [];
+		add_action( 'pv/ms-offsite-backups/item_sent/custom_module', static function ( QueueItem $item ) use ( &$deadlines ): void {
+			$deadlines['module'] = QueueTable::get( $item->id )?->leaseUntilGmt;
+			self::elapseLeaseTime( $item->id, 210 );
+		} );
+		add_action( 'pv/ms-offsite-backups/item_sent', static function ( QueueItem $item ) use ( &$deadlines ): void {
+			$deadlines['global'] = QueueTable::get( $item->id )?->leaseUntilGmt;
+		} );
+
+		$minimum = QueueTable::now( 300 );
+		$run = Sender::processQueue();
+		self::assertInstanceOf( RunResult::class, $run );
+		self::assertSame( [ 'module', 'global' ], array_keys( $deadlines ) );
+		self::assertGreaterThanOrEqual( $minimum, $deadlines['module'] );
+		self::assertGreaterThanOrEqual( $minimum, $deadlines['global'] );
+		self::assertSame( [ 'PUT' ], array_column( $this->s3Requests, 'method' ) );
+		self::assertSame( 1, $run->succeeded );
+		self::assertNull( QueueTable::get( $id ) );
+	}
+
 	/** @return array<string, array{bool}> */
 	public static function listenerLeaseLoss(): array {
 		return [ 'expired' => [ false ], 'reclaimed' => [ true ] ];
@@ -869,6 +896,17 @@ final class SenderTest extends WP_UnitTestCase {
 
 	private function s3RequestCount(): int {
 		return count( $this->s3Requests );
+	}
+
+	private static function elapseLeaseTime( int $id, int $seconds ): void {
+		$wpdb    = Schema::db();
+		$updated = $wpdb->query( $wpdb->prepare(
+			'UPDATE %i SET lease_until_gmt = DATE_SUB(lease_until_gmt, INTERVAL %d SECOND) WHERE id = %d',
+			Schema::queueTable(),
+			$seconds,
+			$id
+		) ?? '' );
+		self::assertSame( 1, $updated );
 	}
 
 	private function writeSiteUpload( int $blog_id, string $relative_path, string $contents ): string {

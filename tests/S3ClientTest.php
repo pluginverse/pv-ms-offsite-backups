@@ -144,9 +144,9 @@ final class S3ClientTest extends WP_UnitTestCase {
 	}
 
 	public function test_steady_progress_renews_the_lease_before_the_first_http_attempt(): void {
-		UploadStream::$bytes         = 'abcdefghi';
-		UploadStream::$size          = null;
-		UploadStream::$slowFirstRead = true;
+		UploadStream::$bytes          = 'abcdefghi';
+		UploadStream::$size           = null;
+		UploadStream::$slowReadOffset = 0;
 		$renewals = 0;
 		$client = new S3Client( $this->credentials(), static function () use ( &$renewals ): bool {
 			$renewals++;
@@ -163,7 +163,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 			$result = $client->putFile( 'slow', 'pvstream://slow' );
 		} finally {
 			stream_wrapper_unregister( 'pvstream' );
-			UploadStream::$slowFirstRead = false;
+			UploadStream::$slowReadOffset = null;
 		}
 
 		self::assertInstanceOf( S3Response::class, $result );
@@ -172,22 +172,50 @@ final class S3ClientTest extends WP_UnitTestCase {
 		self::assertSame( hash( 'sha256', UploadStream::$bytes ), $result->sha256 );
 	}
 
+	/** @return array<string, array{?int, int, list<string>}> */
+	public static function slowReadFailures(): array {
+		return [
+			'initial probe'   => [ null, 0, [] ],
+			'first part'      => [ 12, 0, [ 'POST', 'DELETE' ] ],
+			'after the probe' => [ null, 6, [ 'POST', 'PUT', 'DELETE' ] ],
+		];
+	}
+
+	/**
+	 * @dataProvider slowReadFailures
+	 * @param list<string> $methods
+	 */
+	public function test_read_heartbeat_failure_stops_upload( ?int $size, int $offset, array $methods ): void {
+		UploadStream::$bytes          = 'abcdefghijkl';
+		UploadStream::$size           = $size;
+		UploadStream::$slowReadOffset = $offset;
+		$client = new S3Client(
+			$this->credentials( multipartThreshold: 5, multipartChunkSize: 5 ),
+			static fn (): bool => null !== UploadStream::$slowReadOffset,
+		);
+		$this->mockMultipartRequests();
+
+		stream_wrapper_register( 'pvstream', UploadStream::class );
+		try {
+			$result = $client->putFile( 'slow', 'pvstream://interrupted' );
+		} finally {
+			stream_wrapper_unregister( 'pvstream' );
+			UploadStream::$slowReadOffset = null;
+		}
+
+		self::assertInstanceOf( WP_Error::class, $result );
+		self::assertSame( 'lease_lost', $result->get_error_code() );
+		// Distinguish the failed read heartbeat from a later pre-request check.
+		self::assertStringContainsString( 'reading the source', $result->get_error_message() );
+		self::assertSame( $methods, array_column( $this->requests, 'method' ) );
+		if ( [] !== $methods ) {
+			self::assertStringContainsString( 'uploadId=id', $this->requests[ count( $methods ) - 1 ]->url );
+		}
+	}
+
 	public function test_incorrect_stream_lengths_never_put_or_complete(): void {
 		$client = new S3Client( $this->credentials( multipartThreshold: 5, multipartChunkSize: 5 ) );
-		add_filter(
-			'pv/ms-offsite-backups/s3_pre_http_request',
-			function ( mixed $pre, S3Request $request ): S3Response {
-				unset( $pre );
-				$this->requests[] = $request;
-				if ( str_contains( $request->url, 'uploads=' ) ) {
-					return new S3Response( 200, [], '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>' );
-				}
-
-				return new S3Response( 200, [ 'etag' => '"p"' ], '' );
-			},
-			10,
-			2
-		);
+		$this->mockMultipartRequests();
 
 		stream_wrapper_register( 'pvstream', UploadStream::class );
 		try {
@@ -469,6 +497,23 @@ final class S3ClientTest extends WP_UnitTestCase {
 		// Credentials refuse PHP serialization.
 		$this->expectException( \LogicException::class );
 		serialize( $this->credentials() );
+	}
+
+	private function mockMultipartRequests(): void {
+		add_filter(
+			'pv/ms-offsite-backups/s3_pre_http_request',
+			function ( mixed $pre, S3Request $request ): S3Response {
+				unset( $pre );
+				$this->requests[] = $request;
+				if ( str_contains( $request->url, 'uploads=' ) ) {
+					return new S3Response( 200, [], '<InitiateMultipartUploadResult><UploadId>id</UploadId></InitiateMultipartUploadResult>' );
+				}
+
+				return new S3Response( 200, [ 'etag' => '"p"' ], '' );
+			},
+			10,
+			2
+		);
 	}
 
 	private function credentials(

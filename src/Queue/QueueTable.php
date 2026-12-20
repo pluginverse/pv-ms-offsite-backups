@@ -424,7 +424,7 @@ final class QueueTable {
 	}
 
 	/**
-	 * Extends a live lease before an HTTP attempt. MySQL can report zero affected
+	 * Extends a live lease for the current worker. MySQL can report zero affected
 	 * rows for an unchanged timestamp, but a failed UPDATE must stop the worker.
 	 */
 	public static function renewLease( int $id, string $lease_token, int $lease_seconds ): bool {

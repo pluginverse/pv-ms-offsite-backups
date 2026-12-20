@@ -13,7 +13,8 @@ All notable changes to this project will be documented in this file.
 ### Fixed
 
 - The sender renews the lease before each S3 attempt, including retries, and during slow source reads that continue to make progress. A short lease is extended for the run to cover the filtered request timeout plus 15 seconds. Expired workers cannot renew, send more work or publish confirmations. A worker may still abort its own unfinished multipart upload.
-- A fully confirmed delete that finishes after expiry can retire its original queue row only if the lease token still matches. It counts toward the delete cap and may retire without either success notification. This avoids repeating the delete solely because the lease expired. A PUT interrupted by lease loss between notifications stays available for retry.
+- The sender renews the live lease before each module and global `item_sent` action. A slow upload no longer consumes the module action's time, and the global action gets a fresh lease. A PUT interrupted by lease loss between notifications stays available for retry.
+- A fully confirmed delete can retire after lease expiry only if the original token still matches. It counts toward the delete cap even if one or both success notifications were skipped. This avoids repeating the delete solely because the lease expired.
 - Scoped CLI status skips schema repair and cron scheduling even when the site selector comes from WP-CLI configuration.
 - Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
 - Enqueue and lookup normalize leading slashes and spaces consistently and reject URLs and control characters that trimming could previously hide. The public single-item queue filter now applies custom key generation once.
