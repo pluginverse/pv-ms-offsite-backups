@@ -24,7 +24,7 @@ Install a tagged release or the built branch with Composer (runtime files only, 
     { "type": "vcs", "url": "https://github.com/pluginverse/pv-ms-offsite-backups" }
   ],
   "require": {
-    "pluginverse/pv-ms-offsite-backups": "^0.1"
+    "pluginverse/pv-ms-offsite-backups": "^0.2.0"
   }
 }
 ```
@@ -37,10 +37,10 @@ Uninstalling the plugin drops the network queue table, deletes the schema versio
 
 ### Upgrading for PUT receipts
 
-The proposed first release with these APIs is **0.2.0**. Once tagged, consumers that require receipts should change `^0.1` to **`^0.2.0`**. Composer's `^0.1` range stops before 0.2.0.
+PUT receipts and read-only site checks are available from **0.2.0**. Consumers that require these APIs should change `^0.1` to **`^0.2.0`**. Composer's `^0.1` range stops before 0.2.0.
 
 1. Prepare the consumer's receipt store and listener. During a rolling upgrade, treat absent filters, missing fields and old confirmations as unknown.
-2. After the tag exists, run `composer require 'pluginverse/pv-ms-offsite-backups:^0.2.0'` in the consuming project. Review the lockfile and load the new code on every writer and worker. Restart long-running PHP processes.
+2. Run `composer require 'pluginverse/pv-ms-offsite-backups:^0.2.0'` in the consuming project. Review the lockfile and load the new code on every writer and worker. Restart long-running PHP processes.
 3. Keep the current queue, cron, credentials and permissions. No schema migration or reactivation is needed. Check custom paths for URLs, control characters or leading spaces mixed with slashes. Keep key filters deterministic. The default lease covers the standard request timeout and backoff. For custom retry delays or blocking stream wrappers, allow enough time for a single blocking call between renewals.
 4. Check `wp pv-ms-offsite-backups status --site=12 --format=json` with a known site ID. Confirm the next normal upload reaches the listener. Existing `backup_sent_at` values remain intact. Never infer a version or automatically requeue historical files to fill gaps.
 

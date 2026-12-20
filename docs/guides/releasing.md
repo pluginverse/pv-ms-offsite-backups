@@ -8,7 +8,7 @@ description: How PV Multisite Offsite Backups ships via Composer (semver tags an
 The plugin supports two clean distribution workflows with zero runtime Composer dependencies:
 
 1. **Composer (GitHub VCS / Packagist)**
-   - **Tagged releases (`^0.1`)**: `.gitattributes` marks every development-only file and directory (`tests/`, `docs/`, `bin/`, `.github/`, `phpstan.dist.neon`, `rector.php`, etc.) as `export-ignore`, so Composer dist archives for semver tags (`v0.1.0`, `v1.0.0`) contain only runtime files plus `composer.json`.
+   - **Tagged releases (`^0.2.0`)**: `.gitattributes` marks every development-only file and directory (`tests/`, `docs/`, `bin/`, `.github/`, `phpstan.dist.neon`, `rector.php`, etc.) as `export-ignore`, so Composer dist archives for semver tags (`v0.2.0`, `v1.0.0`) contain only runtime files plus `composer.json`.
    - **Built branches (`dev-main-built` / `dev-release-built`)**: `.github/workflows/ci.yml` publishes `<branch>-built` on every passing push using `.deploy.gitignore`, and `.github/workflows/release.yml` updates `release-built` on stable tagged releases.
 2. **WordPress.org Plugin Directory + GitHub Release ZIP**
    - `pv-ms-offsite-backups.php` omits `Update URI` so WordPress.org updates work cleanly.
@@ -29,15 +29,15 @@ The plugin supports two clean distribution workflows with zero runtime Composer 
    ```
 4. Commit the version bump on `main`, push `main`, then create and push a matching semver tag:
    ```sh
-   git tag v0.1.0
-   git push origin main v0.1.0
+   git tag v0.2.0
+   git push origin main v0.2.0
    ```
 5. `.github/workflows/release.yml` automatically:
    - Verifies the tag matches `pv-ms-offsite-backups.php` and `readme.txt`
    - Runs `composer check`, PHP 7.4 entry-file linting, Multisite PHPUnit, and WordPress.org Plugin Check
    - Builds `dist/pv-ms-offsite-backups.zip` and publishes a GitHub Release with the installable ZIP attached
    - Updates `release-built` for Composer tracking
-   - Deploys to WordPress.org SVN via `10up/action-wordpress-plugin-deploy@stable` (skipped with a notice until `SVN_USERNAME` and `SVN_PASSWORD` repository secrets are added; pre-release tags such as `v0.1.0-rc.1` always run with `dry-run: true`)
+   - Deploys to WordPress.org SVN via `10up/action-wordpress-plugin-deploy@stable` (skipped with a notice until `SVN_USERNAME` and `SVN_PASSWORD` repository secrets are added; pre-release tags such as `v0.2.0-rc.1` always run with `dry-run: true`)
 
 ## Updating WordPress.org banners, icons, screenshots, and Live Preview blueprint
 

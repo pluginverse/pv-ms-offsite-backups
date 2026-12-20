@@ -2,7 +2,7 @@
 /**
  * Plugin Name: PV Multisite Offsite Backups
  * Description: Network-wide offsite media backup queue and S3 sender for WordPress Multisite.
- * Version: 0.1.0
+ * Version: 0.2.0
  * Requires at least: 6.9
  * Requires PHP: 8.4
  * Author: Plugin Verse

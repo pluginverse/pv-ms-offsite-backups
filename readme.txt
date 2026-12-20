@@ -4,7 +4,7 @@ Tags: multisite, s3, backups, media, wp-cli
 Requires at least: 6.9
 Tested up to: 7.2
 Requires PHP: 8.4
-Stable tag: 0.1.0
+Stable tag: 0.2.0
 License: GPL-3.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-3.0.html
 
@@ -72,6 +72,12 @@ No. Archiving a site does not trigger `wp_delete_site`. Archived sites remain ba
 The sender parks delete operations for that run, logs a critical entry, and fires `pv/ms-offsite-backups/delete_cap_exceeded` while continuing to drain `put` backups. Inspect queued deletes with `wp pv-ms-offsite-backups list --operation=delete` and run `wp pv-ms-offsite-backups process --allow-mass-delete` for intentional cleanups.
 
 == Changelog ==
+
+= 0.2.0 =
+* Successful PUTs report the S3 version ID when available, payload byte count and SHA-256 through the existing confirmation actions.
+* New read-only filters resolve upload keys and report queue health for one site. WP-CLI supports `wp pv-ms-offsite-backups status --site=12 --format=json`.
+* The sender checks upload lengths and multipart completion, and renews its lease during slow reads, before requests and before each confirmation action.
+* No queue migration, new S3 permissions or historical requeue is required.
 
 = 0.1.0 =
 * Initial release: network-wide shared backup queue, zero-dependency AWS SigV4 S3 sender, native WordPress media module, subsite deletion prefix pruning, hook/filter API, and WP-CLI command suite.

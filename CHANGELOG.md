@@ -4,6 +4,8 @@ All notable changes to this project will be documented in this file.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-20
+
 ### Added
 
 - Successful PUTs now include a nullable S3 version ID, byte count and lowercase SHA-256 in both existing `item_sent` actions. Single and multipart uploads measure the bytes sent, including retries on non-seekable streams. Deletes still omit version IDs and return null for all three receipt fields.
@@ -18,10 +20,11 @@ All notable changes to this project will be documented in this file.
 - Scoped CLI status skips schema repair and cron scheduling even when the site selector comes from WP-CLI configuration.
 - Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
 - Enqueue and lookup normalize leading slashes and spaces consistently and reject URLs and control characters that trimming could previously hide. The public single-item queue filter now applies custom key generation once.
+- Plugin Check runs on PHP 8.4 in CI and release builds. The distribution includes the GPL license and explains what data the configured storage service receives.
 
 ### Upgrade
 
-See [the upgrade instructions](readme.md#upgrading-for-put-receipts). No queue migration, new writer permissions or historical requeue is required.
+Composer consumers that need these APIs should change `^0.1` to `^0.2.0`. See [the upgrade instructions](readme.md#upgrading-for-put-receipts). No queue migration, new writer permissions or historical requeue is required.
 
 ## [0.1.0] - 2026-12-13
 
