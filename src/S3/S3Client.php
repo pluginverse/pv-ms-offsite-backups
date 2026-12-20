@@ -61,8 +61,8 @@ final readonly class S3Client {
 
 	/**
 	 * Uploads a file from a local path or PHP stream wrapper (such as VIP File
-	 * System), automatically switching to multipart upload above the configured
-	 * threshold so memory usage stays bounded to one chunk.
+	 * System). Use multipart above the smaller of the threshold and chunk size
+	 * so the single-part probe never buffers more than one chunk plus one byte.
 	 *
 	 * @param array<string, string>        $extra_headers
 	 * @param null|callable(int): bool     $on_part_uploaded Heartbeat called after each multipart part; returning false aborts upload.
@@ -93,23 +93,21 @@ final readonly class S3Client {
 		}
 
 		try {
-			$expected_size = $this->streamSize( $file, $local_path );
+			$expected_size     = $this->streamSize( $file, $local_path );
+			$single_part_limit = min( $this->credentials->multipartThreshold, $this->credentials->multipartChunkSize );
 
-			if ( null !== $expected_size && $expected_size > $this->credentials->multipartThreshold ) {
+			if ( null !== $expected_size && $expected_size > $single_part_limit ) {
 				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, '', $expected_size, $on_part_uploaded );
 			}
 
-			// Bound the probe buffer for unknown-size streams to the smaller of
-			// threshold and chunk size so large thresholds never buffer unbounded RAM.
-			$probe_limit = $expected_size ?? min( $this->credentials->multipartThreshold, $this->credentials->multipartChunkSize );
-
-			$initial = $this->readExactBytes( $file, $probe_limit + 1 );
+			// The extra byte reveals either an incorrect length or a larger unknown-size stream.
+			$initial = $this->readExactBytes( $file, ( $expected_size ?? $single_part_limit ) + 1 );
 
 			if ( $initial instanceof WP_Error ) {
 				return $initial;
 			}
 
-			if ( null === $expected_size && strlen( $initial ) > $probe_limit ) {
+			if ( null === $expected_size && strlen( $initial ) > $single_part_limit ) {
 				return $this->putStreamMultipart( $key, $file, $content_type, $extra_headers, $initial, null, $on_part_uploaded );
 			}
 

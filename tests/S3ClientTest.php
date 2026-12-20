@@ -89,9 +89,26 @@ final class S3ClientTest extends WP_UnitTestCase {
 		self::assertSame( '0', new S3Response( 200, [ 'X-Amz-Version-ID' => '0' ], '' )->versionId() );
 	}
 
-	public function test_non_seekable_probe_and_retries_hash_only_the_accepted_payload(): void {
+	public function test_known_file_at_chunk_limit_uses_one_put(): void {
+		$client = new S3Client( $this->credentials( multipartThreshold: 100, multipartChunkSize: 5 ) );
+		$this->mockMultipartRequests();
+		$result = $client->putFile( 'small', $this->createTempFile( 'abcde' ) );
+
+		self::assertInstanceOf( S3Response::class, $result );
+		self::assertSame( [ 'PUT' ], array_column( $this->requests, 'method' ) );
+		self::assertSame( 5, $result->sizeBytes );
+		self::assertSame( hash( 'sha256', 'abcde' ), $result->sha256 );
+	}
+
+	/** @return array<string, array{bool}> */
+	public static function streamSizes(): array {
+		return [ 'unknown size' => [ false ], 'known size above chunk limit' => [ true ] ];
+	}
+
+	/** @dataProvider streamSizes */
+	public function test_non_seekable_probe_and_retries_hash_only_the_accepted_payload( bool $known_size ): void {
 		UploadStream::$bytes = "abc\0defghijkl";
-		UploadStream::$size  = null;
+		UploadStream::$size  = $known_size ? strlen( UploadStream::$bytes ) : null;
 		$client = new S3Client( $this->credentials( multipartThreshold: 100, multipartChunkSize: 5 ) );
 		add_filter(
 			'pv/ms-offsite-backups/s3_pre_http_request',
@@ -125,7 +142,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 
 		stream_wrapper_register( 'pvstream', UploadStream::class );
 		try {
-			$result = $client->putFile( 'video', 'pvstream://unknown' );
+			$result = $client->putFile( 'video', 'pvstream://video' );
 		} finally {
 			stream_wrapper_unregister( 'pvstream' );
 		}
@@ -214,7 +231,7 @@ final class S3ClientTest extends WP_UnitTestCase {
 	}
 
 	public function test_incorrect_stream_lengths_never_put_or_complete(): void {
-		$client = new S3Client( $this->credentials( multipartThreshold: 5, multipartChunkSize: 5 ) );
+		$client = new S3Client( $this->credentials( multipartThreshold: 100, multipartChunkSize: 5 ) );
 		$this->mockMultipartRequests();
 
 		stream_wrapper_register( 'pvstream', UploadStream::class );

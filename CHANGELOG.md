@@ -19,6 +19,7 @@ All notable changes to this project will be documented in this file.
 - A fully confirmed delete can retire after lease expiry only if the original token still matches. It counts toward the delete cap even if one or both success notifications were skipped. This avoids repeating the delete solely because the lease expired.
 - Scoped CLI status skips schema repair and cron scheduling even when the site selector comes from WP-CLI configuration.
 - Uploads reject inconsistent lengths and incomplete multipart results. Multipart ETags can also come from completion XML.
+- Files larger than one configured chunk use multipart upload even when the multipart threshold is higher. This bounds memory use for known-size files as well as streams of unknown length.
 - Enqueue and lookup normalize leading slashes and spaces consistently and reject URLs and control characters that trimming could previously hide. The public single-item queue filter now applies custom key generation once.
 - Plugin Check runs on PHP 8.4 in CI and release builds. The distribution includes the GPL license and explains what data the configured storage service receives.
 

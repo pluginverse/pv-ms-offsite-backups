@@ -66,7 +66,7 @@ Supply S3 bucket, region, and credentials from environment variables, constants,
 | `storage_class` | string | `'GLACIER_IR'` | `x-amz-storage-class` header value (`''` to omit) |
 | `server_side_encryption` | string | `'AES256'` | `x-amz-server-side-encryption` header (`''`, `'AES256'`, `'aws:kms'`, or `'aws:kms:dsse'`) |
 | `request_timeout` | int | `120` | HTTP request timeout in seconds passed to `wp_remote_request()` |
-| `multipart_threshold` | int | `5242880` (5 MiB) | File size threshold above which Multipart Upload is used (minimum 5 MiB) |
+| `multipart_threshold` | int | `5242880` (5 MiB) | Files larger than this threshold or one chunk use Multipart Upload (minimum 5 MiB) |
 | `multipart_chunk_size` | int | `5242880` (5 MiB) | Multipart part size in bytes (minimum 5 MiB) |
 | `http_max_retries` | int | `2` | Inline retries (with fresh SigV4 timestamps) for transient 429/5xx/transport errors |
 
@@ -434,4 +434,5 @@ On failure (exit 1), read the JSON error from stdout. Codes are `invalid_blog_id
 
 - `docs/guides/writing-a-module.md`: how downstream plugins enqueue files and record confirmations on top of the shared queue.
 - `docs/guides/s3-and-restore.md`: S3 bucket setup, 90-day versioned lifecycle JSON, least-privilege IAM policy, and WordPress VIP restore runbook.
+- [One-site prefix cleanup proposal](docs/guides/prefix-cleanup-proposal.md) describes a future design. This release adds no cleanup command.
 - `docs/guides/releasing.md`: Composer and WordPress.org release workflows.
