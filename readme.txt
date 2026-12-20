@@ -27,6 +27,12 @@ Designed for Multisite networks managed as code (and equally compatible with sin
 * **WP-CLI command suite**: `wp pv-ms-offsite-backups status|list|backfill|process|failed|requeue|create-table`.
 * **Hook-first extensibility**: downstream plugins and site code add custom upload directories (form uploads, recordings, custom stores) to the shared queue without coupling to S3 or plugin classes.
 
+= External service =
+
+Offsite backups require an Amazon S3 bucket or an S3-compatible storage service that you configure. After you supply valid bucket credentials, the plugin sends file contents and object keys (which can include filenames) to that bucket when the backup queue runs. It also sends requests to list or delete objects when processing queued deletions. Uploaded files may contain personal data.
+
+An AWS account and bucket are required when using [Amazon S3](https://aws.amazon.com/s3/). See the [AWS Service Terms](https://aws.amazon.com/service-terms/) and [AWS Privacy Notice](https://aws.amazon.com/privacy/). If you configure another S3-compatible provider, that provider receives the requests and its terms and privacy policy apply.
+
 == Installation ==
 
 = From WordPress.org or ZIP =

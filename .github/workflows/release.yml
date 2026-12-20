@@ -136,7 +136,8 @@ jobs:
       - name: Stage WordPress.org distribution directory
         run: |
           php bin/build-dist.php --no-zip
-          printf '{ "phpVersion": "8.4", "plugins": [] }\n' > .wp-env.json
+          # Plugin Check creates .wp-env.json. wp-env merges this override on startup.
+          printf '{ "phpVersion": "8.4" }\n' > .wp-env.override.json
 
       - name: Run WordPress Plugin Check on release build
         uses: WordPress/plugin-check-action@v1
